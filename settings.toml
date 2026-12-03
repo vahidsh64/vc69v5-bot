@@ -47,7 +47,7 @@ enabled = true
 [exchanges]
 # صرافی‌های ccxt که نمی‌خواهید، مثلاً ["BINANCE", "BYBIT"]
 # (BINANCE و BYBIT روی آی‌پی آمریکایی GitHub بسته هستند و خودکار رد می‌شوند)
-exclude = []
+exclude = ["LBANK"]
 
 [telegram]
 # پیام تست تلگرام فقط یک بار (اولین اجرا) ارسال می‌شود.
