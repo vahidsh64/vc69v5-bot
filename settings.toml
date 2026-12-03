@@ -21,7 +21,7 @@ source = "close"             # close open high low hl2 hlc3 ohlc4 hlcc4
 different = 5                # ورودی Different اندیکاتور
 min_volume = 69              # ورودی Min Volume اندیکاتور (حداقل 55)
 volume_sma_length = 20       # طول میانگین حجم
-min_exchanges = 2            # Minimum Exchange Count
+min_exchanges = 6            # Minimum Exchange Count
 min_weight = 10              # Min weighted confirmation به درصد (10 یعنی 10٪)
 show_global_signals = false  # سیگنال GLOBAL LONG / SHORT
 
