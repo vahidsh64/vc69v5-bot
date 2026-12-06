@@ -142,10 +142,10 @@ def load_settings(path):
         raise SettingsError(f"settings file not found: {path}")
     except tomllib.TOMLDecodeError as e:
         raise SettingsError(f"settings.toml has a syntax error: {e}")
-    unknown = set(raw) - set(DEFAULTS) - {"profile"}
+    unknown = set(raw) - set(DEFAULTS) - {"profile", "rule"}
     if unknown:
         raise SettingsError(f"unknown section(s) {sorted(unknown)} - allowed: "
-                            f"{', '.join(f'[{k}]' for k in [*DEFAULTS, 'profile.NAME'])}")
+                            f"{', '.join(f'[{k}]' for k in [*DEFAULTS, 'profile.NAME', '[rule]'])}")
 
     test_id = _table(raw, "telegram")["test_message_id"]
     if isinstance(test_id, bool) or not isinstance(test_id, int):
@@ -198,6 +198,35 @@ def load_settings(path):
         use_tv_perp=mk["tv_perp"] and tv_enabled,
         exchanges=labels, live_assets=tuple(assets))
 
+    # [[rule]]: own min_exchanges / min_weight for a group of chart timeframes
+    rule_map = {}      # chart timeframe in minutes -> (min_exchanges | None, min_weight | None)
+    raw_rules = raw.get("rule", [])
+    if not isinstance(raw_rules, list):
+        raise SettingsError("use [[rule]] sections (double brackets)")
+    for i, r in enumerate(raw_rules, 1):
+        where = f"[[rule]] #{i}"
+        if not isinstance(r, dict):
+            raise SettingsError(f"{where} must be a table")
+        bad = set(r) - {"timeframes", "min_exchanges", "min_weight"}
+        if bad:
+            raise SettingsError(f"{where}: unknown setting(s) {sorted(bad)} - allowed: "
+                                "timeframes, min_exchanges, min_weight")
+        tfs_r = _tf_list(r.get("timeframes"), f"{where}.timeframes")
+        me_r = _num(r["min_exchanges"], f"{where}.min_exchanges", 1, 100, as_int=True) \
+            if "min_exchanges" in r else None
+        mw_r = _num(r["min_weight"], f"{where}.min_weight", 0, 100) / 100.0 \
+            if "min_weight" in r else None
+        if me_r is None and mw_r is None:
+            raise SettingsError(f"{where}: set min_exchanges and/or min_weight")
+        for tf_ in tfs_r:
+            try:
+                m_ = app.parse_tf_minutes(tf_)
+            except ValueError as e:
+                raise SettingsError(f"{where}: {e}")
+            if m_ in rule_map:
+                raise SettingsError(f"{where}: timeframe {tf_} is listed in more than one [[rule]]")
+            rule_map[m_] = (me_r, mw_r)
+
     raw_prof = raw.get("profile", {})
     if not isinstance(raw_prof, dict):
         raise SettingsError("[profile.NAME] sections expected")
@@ -236,6 +265,10 @@ def load_settings(path):
             except ValueError as e:
                 raise SettingsError(f"{where} (LTF {ltf}): {e}")
             pr["params"][ltf] = p
+        pr["eff"] = {}
+        for tf_ in pr["chart_tfs"]:
+            r_me, r_mw = rule_map.get(app.parse_tf_minutes(tf_), (None, None))
+            pr["eff"][tf_] = (r_me if r_me is not None else me, r_mw if r_mw is not None else mw)
         if pr["enabled"]:
             profiles[name] = pr
     if not profiles:
@@ -251,13 +284,18 @@ def settings_text(s):
     mk = [n for n, on in (("spot", b.use_spot), ("futures", b.use_futures), ("CFD", b.use_cfd),
                           ("TV-spot", b.use_tv_spot), ("TV-perp", b.use_tv_perp)) if on]
     lines = [f"Coins: {', '.join(s['assets'])}",
-             f"Rule: one market with >= {b.min_exchange_count} confirming exchanges holding "
-             f">= {round(b.min_confirm * 100)}% of its volume",
+             "Rule: one market with enough confirming exchanges holding enough of its volume "
+             "(exchanges / weight per chart timeframe below)",
              f"Markets: {', '.join(mk)} | exchanges: {len(b.exchanges)}"]
     for name, pr in s["profiles"].items():
         when = "every run (15 min)" if pr["every_hours"] == 0 else f"every {pr['every_hours']}h (Tehran)"
         lines.append(f"Profile {name}: charts {','.join(pr['chart_tfs'])} x LTF "
                      f"{','.join(pr['ltfs'])} | {when}")
+        groups = {}
+        for tf_, (me_, mw_) in pr["eff"].items():
+            groups.setdefault((me_, round(mw_ * 100)), []).append(tf_)
+        for (me_, mw_), tfs_ in groups.items():
+            lines.append(f"   {','.join(tfs_)}: >= {me_} exchanges holding >= {mw_}%")
     return "\n".join(lines)
 
 
@@ -502,6 +540,8 @@ async def run_ltf(eng, settings, prof, ltf, p, state, state_path, now_ms, deadli
             b_now = now_ms // C_ms * C_ms        # close time of the newest closed bar
             last = first_last(a, tf)
             n_bars = n_sig = 0
+            me_tf, mw_tf = prof["eff"][tf]
+            p_tf = dataclasses.replace(p, min_exchange_count=me_tf, min_confirm=mw_tf)
             for B in range(last + C_ms, b_now + 1, C_ms):
                 xau_closed = a == "XAU" and app.xau_weekend_closed(B)[0]
                 per_ex = []
@@ -513,11 +553,12 @@ async def run_ltf(eng, settings, prof, ltf, p, state, state_path, now_ms, deadli
                         per_ex.append((s.label, h))
                 if not per_ex:
                     continue
-                res = app.combine(per_ex, p, a, tf, coin_map)
+                res = app.combine(per_ex, p_tf, a, tf, coin_map)
                 n_bars += 1
                 pr_ = app.combine(per_ex, p_probe, a, tf, coin_map)
-                log.info("%s %s/%s bar %s | %d sources | %s", a, tf, ltf,
-                         app.fmt_time(B - C_ms), res["used"], probe_text(pr_["buy"], pr_["sell"]))
+                log.info("%s %s/%s bar %s | %d sources | need %d ex & %d%% | %s", a, tf, ltf,
+                         app.fmt_time(B - C_ms), res["used"], me_tf, round(mw_tf * 100),
+                         probe_text(pr_["buy"], pr_["sell"]))
                 for side, info in app.signals_from(res):
                     text = app.format_signal(side, a, tf, ltf, B, info)
                     log.info("SIGNAL\n%s", text)
