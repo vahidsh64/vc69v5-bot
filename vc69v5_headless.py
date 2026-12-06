@@ -3,34 +3,31 @@
 vc69v5 headless runner - one check per invocation, made for GitHub Actions.
 Runs the LATEST Windows program (vc69v5_app.py) without a window.
 
+Two PROFILES (settings.toml, [profile.fast] and [profile.slow]):
+  fast  chart 3m/15m/30m on LTF 1m           every run (every 15 minutes)
+  slow  chart 60m/120m/180m on LTF 3m and 5m  once per 4 hours (Tehran 00:00, 04:00, ...)
+        - candles of the lower timeframe are downloaded NATIVELY (3m / 5m), not built
+          from 1m, so the download and the calculation stay light
+        - the run of that slot REPLACES the fast run; the next fast run automatically
+          catches up the bars that closed meanwhile (state file + max_lookback_min)
+
 Every run:
-  1. reads settings.toml (all settings live there - edit it on GitHub)
+  1. reads settings.toml and decides which profile is due
   2. first run only: sends a Telegram TEST message (connection check)
   3. downloads the recent candles of every source (ccxt + TradingView/CFD)
-  4. evaluates EVERY chart bar closed since the previous run (state file),
-     so a late GitHub trigger never misses or repeats a signal
-  5. sends every new signal to Telegram in exactly the live format of the
-     Windows program:
-        🟢 BUY  BTC/USDT  3m / 1m
-        Spot: 2/14/27
-        Futu: 5/14/79
-        Weight: 19%
-        2026-11-09 10:18
-     (x/y/z = confirming exchanges / exchanges with data / their volume % of
-      that market).  No price / take-profit / stop-loss is sent.
-
-The firing rule is the Windows program's own rule, the same for every coin:
-a signal fires when ANY ONE market (spot / futures / CFD / TV-spot / TV-perp)
-has at least [signal].min_exchanges confirming exchanges holding at least
-[signal].min_weight % of THAT market's volume.
+  4. evaluates EVERY chart bar closed since the previous run of that profile
+  5. sends every new signal to Telegram in the live format of the Windows program
+  6. appends the signal ledger (data/signals_*.csv) and the reference prices
+     (data/prices_*.csv) - see vc69v5_app.py, "SIGNAL LEDGER"
 
 Secrets (GitHub -> Settings -> Secrets and variables -> Actions):
   TG_TOKEN / TG_CHAT      Telegram bot token and chat id
   TV_USER / TV_PASS       optional TradingView login (fewer rate limits)
 
 Local tests:
-  python vc69v5_headless.py --check-settings     validate settings.toml and print it
-  python vc69v5_headless.py --dry-run            run once, log signals, send nothing
+  python vc69v5_headless.py --check-settings          validate settings.toml and print it
+  python vc69v5_headless.py --dry-run                 run once, send nothing
+  python vc69v5_headless.py --dry-run --profile slow  force a profile
 """
 
 import argparse
@@ -52,7 +49,10 @@ log = logging.getLogger("vc69v5.headless")
 
 TEHRAN = app.TZ
 MINUTE_MS = app.MINUTE_MS
+HOUR_MS = 3600 * 1000
+TEHRAN_OFFSET_MS = 3 * HOUR_MS + 30 * 60 * 1000
 STATE_VERSION = 1
+MAX_SLOT_ATTEMPTS = 2
 
 DEFAULTS = {
     "telegram": {"test_message_id": 1},
@@ -61,8 +61,6 @@ DEFAULTS = {
     "assets": {"list": list(app.ASSETS)},
     "markets": {"spot": True, "futures": True, "cfd": True, "tv_spot": True, "tv_perp": True},
     "signal": {
-        "chart_timeframes": ["3m", "15m", "30m", "45m"],
-        "lower_timeframe": "1m",
         "source": "close",
         "different": 5,
         "min_volume": 69,
@@ -71,15 +69,27 @@ DEFAULTS = {
         "min_weight": 10,
         "show_global_signals": False,
     },
-    "runtime": {
-        "first_run_tehran": "",
-        "first_window_min": 15,
-        "max_lookback_min": 360,
-        "max_run_minutes": 12,
-        "exchange_load_seconds": 150,
-        "backfill_seconds": 150,
-        "tv_seconds": 300,
-    },
+    "runtime": {"first_run_tehran": "", "exchange_load_seconds": 150},
+    "ledger": {"enabled": True, "record_prices": True, "retention_days": 45},
+}
+PROFILE_KEYS = {
+    "enabled": True,
+    "chart_timeframes": ["3m", "15m", "30m"],
+    "lower_timeframes": ["1m"],
+    "every_hours": 0,
+    "first_window_min": 15,
+    "max_lookback_min": 360,
+    "max_run_minutes": 12,
+    "backfill_seconds": 150,
+    "tv_seconds": 300,
+    "min_exchanges": None,
+    "min_weight": None,
+}
+BUILTIN_PROFILES = {
+    "fast": {},
+    "slow": {"chart_timeframes": ["60m", "120m", "180m"], "lower_timeframes": ["3m", "5m"],
+             "every_hours": 4, "first_window_min": 240, "max_lookback_min": 1500,
+             "max_run_minutes": 28, "backfill_seconds": 300, "tv_seconds": 420},
 }
 
 
@@ -118,6 +128,12 @@ def _table(raw, name):
     return {**DEFAULTS[name], **t}
 
 
+def _tf_list(v, where):
+    if not isinstance(v, list) or not v or not all(isinstance(t, str) for t in v):
+        raise SettingsError(f'{where}: use a list like ["3m", "15m"]')
+    return [t.strip() for t in v]
+
+
 def load_settings(path):
     try:
         with open(path, "rb") as f:
@@ -126,22 +142,25 @@ def load_settings(path):
         raise SettingsError(f"settings file not found: {path}")
     except tomllib.TOMLDecodeError as e:
         raise SettingsError(f"settings.toml has a syntax error: {e}")
-    unknown = set(raw) - set(DEFAULTS)
+    unknown = set(raw) - set(DEFAULTS) - {"profile"}
     if unknown:
         raise SettingsError(f"unknown section(s) {sorted(unknown)} - allowed: "
-                            f"{', '.join(f'[{k}]' for k in DEFAULTS)}")
+                            f"{', '.join(f'[{k}]' for k in [*DEFAULTS, 'profile.NAME'])}")
 
-    tg = _table(raw, "telegram")
-    test_id = tg["test_message_id"]
+    test_id = _table(raw, "telegram")["test_message_id"]
     if isinstance(test_id, bool) or not isinstance(test_id, int):
         raise SettingsError("[telegram].test_message_id must be a whole number")
 
     rt = _table(raw, "runtime")
-    for k in ("first_window_min", "max_lookback_min", "max_run_minutes",
-              "exchange_load_seconds", "backfill_seconds", "tv_seconds"):
-        rt[k] = _num(rt[k], f"[runtime].{k}", 1, 100000, as_int=True)
+    rt["exchange_load_seconds"] = _num(rt["exchange_load_seconds"],
+                                       "[runtime].exchange_load_seconds", 1, 100000, as_int=True)
     if not isinstance(rt["first_run_tehran"], str):
-        raise SettingsError("[runtime].first_run_tehran must be a text like \"2026-11-08 13:30\"")
+        raise SettingsError('[runtime].first_run_tehran must be a text like "2026-11-08 13:30"')
+
+    lg = _table(raw, "ledger")
+    ledger = {"enabled": _bool(lg["enabled"], "[ledger].enabled"),
+              "record_prices": _bool(lg["record_prices"], "[ledger].record_prices"),
+              "retention_days": _num(lg["retention_days"], "[ledger].retention_days", 1, 3650, as_int=True)}
 
     tv_enabled = _bool(_table(raw, "tradingview")["enabled"], "[tradingview].enabled")
 
@@ -161,22 +180,13 @@ def load_settings(path):
         raise SettingsError(f"[assets].list: unknown coin(s) {bad} - choose from {', '.join(app.ASSETS)}")
     assets = list(dict.fromkeys(assets))
 
-    mk = _table(raw, "markets")
-    mk = {k: _bool(v, f"[markets].{k}") for k, v in mk.items()}
+    mk = {k: _bool(v, f"[markets].{k}") for k, v in _table(raw, "markets").items()}
 
     sg = _table(raw, "signal")
-    tfs = sg["chart_timeframes"]
-    if not isinstance(tfs, list) or not tfs or not all(isinstance(t, str) for t in tfs):
-        raise SettingsError('[signal].chart_timeframes: use a list like ["3m", "15m"]')
-    if not isinstance(sg["lower_timeframe"], str):
-        raise SettingsError('[signal].lower_timeframe: use a text like "1m"')
     if sg["source"] not in app.SOURCES:
         raise SettingsError(f"[signal].source: choose from {', '.join(app.SOURCES)}")
-
-    p = app.Params(
-        chart_tfs=tuple(t.strip() for t in tfs),
-        lower_tf=sg["lower_timeframe"].strip(),
-        source=sg["source"],
+    base = app.Params(
+        chart_tfs=("3m",), lower_tf="1m", source=sg["source"],
         different=_num(sg["different"], "[signal].different", 1, 100, as_int=True),
         min_vol=_num(sg["min_volume"], "[signal].min_volume", 55, 100, as_int=True),
         vol_sma_len=_num(sg["volume_sma_length"], "[signal].volume_sma_length", 1, 200, as_int=True),
@@ -184,51 +194,132 @@ def load_settings(path):
         min_exchange_count=_num(sg["min_exchanges"], "[signal].min_exchanges", 1, 100, as_int=True),
         show_global=_bool(sg["show_global_signals"], "[signal].show_global_signals"),
         use_spot=mk["spot"], use_futures=mk["futures"],
-        use_cfd=mk["cfd"] and tv_enabled,
-        use_tv_spot=mk["tv_spot"] and tv_enabled,
+        use_cfd=mk["cfd"] and tv_enabled, use_tv_spot=mk["tv_spot"] and tv_enabled,
         use_tv_perp=mk["tv_perp"] and tv_enabled,
-        exchanges=labels,
-        live_assets=tuple(assets),
-    )
-    try:
-        p.validate()
-    except ValueError as e:
-        raise SettingsError(str(e))
+        exchanges=labels, live_assets=tuple(assets))
+
+    raw_prof = raw.get("profile", {})
+    if not isinstance(raw_prof, dict):
+        raise SettingsError("[profile.NAME] sections expected")
+    names = list(dict.fromkeys([*BUILTIN_PROFILES, *raw_prof]))
+    profiles = {}
+    for name in names:
+        t = raw_prof.get(name, {})
+        if not isinstance(t, dict):
+            raise SettingsError(f"[profile.{name}] must be a table")
+        unknown = set(t) - set(PROFILE_KEYS)
+        if unknown:
+            raise SettingsError(f"[profile.{name}]: unknown setting(s) {sorted(unknown)} - "
+                                f"allowed: {', '.join(sorted(PROFILE_KEYS))}")
+        m = {**PROFILE_KEYS, **BUILTIN_PROFILES.get(name, {}), **t}
+        where = f"[profile.{name}]"
+        pr = {
+            "name": name,
+            "enabled": _bool(m["enabled"], f"{where}.enabled"),
+            "chart_tfs": tuple(_tf_list(m["chart_timeframes"], f"{where}.chart_timeframes")),
+            "ltfs": tuple(_tf_list(m["lower_timeframes"], f"{where}.lower_timeframes")),
+            "every_hours": _num(m["every_hours"], f"{where}.every_hours", 0, 24, as_int=True),
+        }
+        for k in ("first_window_min", "max_lookback_min", "max_run_minutes",
+                  "backfill_seconds", "tv_seconds"):
+            pr[k] = _num(m[k], f"{where}.{k}", 1, 100000, as_int=True)
+        me = base.min_exchange_count if m["min_exchanges"] is None else \
+            _num(m["min_exchanges"], f"{where}.min_exchanges", 1, 100, as_int=True)
+        mw = base.min_confirm if m["min_weight"] is None else \
+            _num(m["min_weight"], f"{where}.min_weight", 0, 100) / 100.0
+        pr["params"] = {}
+        for ltf in pr["ltfs"]:
+            p = dataclasses.replace(base, chart_tfs=pr["chart_tfs"], lower_tf=ltf,
+                                    min_exchange_count=me, min_confirm=mw)
+            try:
+                p.validate()
+            except ValueError as e:
+                raise SettingsError(f"{where} (LTF {ltf}): {e}")
+            pr["params"][ltf] = p
+        if pr["enabled"]:
+            profiles[name] = pr
+    if not profiles:
+        raise SettingsError("no enabled [profile.*] section")
     if not tv_enabled and (mk["cfd"] or mk["tv_spot"] or mk["tv_perp"]):
         log.info("[tradingview] is off - CFD / TV-spot / TV-perp markets are not used")
     return {"telegram": {"test_message_id": test_id}, "runtime": rt, "tv_enabled": tv_enabled,
-            "assets": assets, "params": p}
+            "assets": assets, "profiles": profiles, "ledger": ledger, "base": base}
 
 
 def settings_text(s):
-    p = s["params"]
-    mk = [n for n, on in (("spot", p.use_spot), ("futures", p.use_futures), ("CFD", p.use_cfd),
-                          ("TV-spot", p.use_tv_spot), ("TV-perp", p.use_tv_perp)) if on]
-    return (f"Coins: {', '.join(s['assets'])}\n"
-            f"Charts: {','.join(p.chart_tfs)} / LTF {p.lower_tf}\n"
-            f"Rule: one market with >= {p.min_exchange_count} confirming exchanges holding "
-            f">= {round(p.min_confirm * 100)}% of its volume\n"
-            f"Markets: {', '.join(mk)} | exchanges: {len(p.exchanges)}")
+    b = s["base"]
+    mk = [n for n, on in (("spot", b.use_spot), ("futures", b.use_futures), ("CFD", b.use_cfd),
+                          ("TV-spot", b.use_tv_spot), ("TV-perp", b.use_tv_perp)) if on]
+    lines = [f"Coins: {', '.join(s['assets'])}",
+             f"Rule: one market with >= {b.min_exchange_count} confirming exchanges holding "
+             f">= {round(b.min_confirm * 100)}% of its volume",
+             f"Markets: {', '.join(mk)} | exchanges: {len(b.exchanges)}"]
+    for name, pr in s["profiles"].items():
+        when = "every run (15 min)" if pr["every_hours"] == 0 else f"every {pr['every_hours']}h (Tehran)"
+        lines.append(f"Profile {name}: charts {','.join(pr['chart_tfs'])} x LTF "
+                     f"{','.join(pr['ltfs'])} | {when}")
+    return "\n".join(lines)
+
+
+# =====================================================================
+# profile schedule
+# =====================================================================
+def slot_start(now_ms, hours):
+    """Start (UTC ms) of the `hours`-long slot that contains now, aligned to Tehran midnight."""
+    span = hours * HOUR_MS
+    return (now_ms + TEHRAN_OFFSET_MS) // span * span - TEHRAN_OFFSET_MS
+
+
+def pick_profile(now_ms, state, settings, forced="auto"):
+    """Which profile this run executes. A slow profile is due when its slot has not been
+    completed yet (at most MAX_SLOT_ATTEMPTS tries per slot); otherwise the fast one runs.
+    The very first run ever is always a fast run."""
+    profiles = settings["profiles"]
+    if forced and forced != "auto":
+        if forced not in profiles:
+            raise SettingsError(f"--profile {forced}: not an enabled profile ({', '.join(profiles)})")
+        return forced
+    if state.get("first_done"):
+        for name, pr in profiles.items():
+            if pr["every_hours"] <= 0:
+                continue
+            slot = slot_start(now_ms, pr["every_hours"])
+            if state["profile_slot"].get(name) != slot and \
+                    state["profile_attempts"].get(f"{name}|{slot}", 0) < MAX_SLOT_ATTEMPTS:
+                return name
+    for name, pr in profiles.items():
+        if pr["every_hours"] <= 0:
+            return name
+    return next(iter(profiles))
+
+
+def state_key(asset, tf, ltf):
+    return f"{asset}|{tf}" if ltf == "1m" else f"{asset}|{tf}|{ltf}"
 
 
 # =====================================================================
 # state
 # =====================================================================
+def _fresh_state():
+    return {"v": STATE_VERSION, "last_bar": {}, "first_done": False, "last_run_utc": None,
+            "test_id": None, "profile_slot": {}, "profile_attempts": {}}
+
+
 def load_state(path):
     try:
         with open(path, encoding="utf-8") as f:
             st = json.load(f)
         if isinstance(st, dict) and st.get("v") == STATE_VERSION \
                 and isinstance(st.get("last_bar"), dict):
-            st.setdefault("test_id", None)
+            for k, v in _fresh_state().items():
+                st.setdefault(k, v)
             return st
         log.warning("state file has an unknown format - starting fresh")
     except FileNotFoundError:
         log.info("no state file yet - first run")
     except Exception as e:  # noqa: BLE001
         log.warning("cannot read state (%s) - starting fresh", e)
-    return {"v": STATE_VERSION, "last_bar": {}, "first_done": False,
-            "last_run_utc": None, "test_id": None}
+    return _fresh_state()
 
 
 def save_state(path, st):
@@ -304,7 +395,7 @@ async def timed(coro, seconds, what):
 async def fill_tv(eng, p, crypto, cfd, n_crypto, n_cfd_by_series, budget_s):
     """TradingView download in small chunks: the time budget is respected and partial
     progress is kept. The first chunk is a probe - if TradingView returns nothing
-    (servers of GitHub are often blocked) the rest is skipped at once."""
+    the rest is skipped at once."""
     end = time.time() + budget_s
     probe_done = False
     for name, lst in (("crypto feeds", crypto), ("CFD feeds", cfd)):
@@ -322,8 +413,7 @@ async def fill_tv(eng, p, crypto, cfd, n_crypto, n_cfd_by_series, budget_s):
             await eng.tv_fill(chunk, p, n)
             if not probe_done:
                 probe_done = True
-                got = sum(1 for s in chunk if len(s.ts))
-                if got == 0:
+                if sum(1 for s in chunk if len(s.ts)) == 0:
                     log.warning("TradingView returned NO data (the server is probably blocked "
                                 "by TradingView) - all TradingView / CFD feeds are skipped this run")
                     return
@@ -337,83 +427,56 @@ def probe_text(res_buy, res_sell):
 
 
 # =====================================================================
-# one pass
+# one lower-timeframe pass of a profile
 # =====================================================================
-async def one_pass(eng, settings, state_path, dry, tg):
-    t0 = time.time()
-    rt = settings["runtime"]
-    p = settings["params"]
+async def run_ltf(eng, settings, prof, ltf, p, state, state_path, now_ms, deadline, dry, tg):
+    """Download + evaluate every (coin, chart tf) of the profile for ONE lower timeframe.
+    Returns (bars, signals, complete)."""
     assets = settings["assets"]
-    p.tg_token, p.tg_chat, p.proxy = tg["token"], tg["chat"], tg["proxy"]
-    p.tv_user, p.tv_pass = tg["tv_user"], tg["tv_pass"]
-    deadline = t0 + rt["max_run_minutes"] * 60
-    now_ms = int(time.time() * 1000)
-
-    fr = rt["first_run_tehran"]
-    if fr:
-        try:
-            fr_ms = int(datetime.strptime(fr, "%Y-%m-%d %H:%M")
-                        .replace(tzinfo=TEHRAN).timestamp() * 1000)
-        except ValueError:
-            raise SettingsError(f"[runtime].first_run_tehran '{fr}': use 'YYYY-MM-DD HH:MM'")
-        if now_ms < fr_ms:
-            log.info("Before the configured first run (%s Tehran) - nothing to do.", fr)
-            return
-
-    state = load_state(state_path)
-    await maybe_send_test(settings, state, tg, dry)
-    save_state(state_path, state)
-
-    L_min = app.parse_tf_minutes(p.lower_tf)
+    L_min = app.parse_tf_minutes(ltf)
     L_ms = L_min * MINUTE_MS
     c_max = max(app.parse_tf_minutes(t) for t in p.chart_tfs)
 
     def first_last(a, tf):
         C = app.parse_tf_minutes(tf) * MINUTE_MS
-        last = state["last_bar"].get(f"{a}|{tf}")
-        if last is None:                         # first run: only the last few minutes
-            last = (now_ms - rt["first_window_min"] * MINUTE_MS) // C * C
-        cap = (now_ms - rt["max_lookback_min"] * MINUTE_MS) // C * C
+        last = state["last_bar"].get(state_key(a, tf, ltf))
+        if last is None:                         # first run: only a short window
+            last = (now_ms - prof["first_window_min"] * MINUTE_MS) // C * C
+        cap = (now_ms - prof["max_lookback_min"] * MINUTE_MS) // C * C
         return max(int(last), cap)               # a stale state never floods Telegram
 
     oldest_last = min(first_last(a, tf) for a in assets for tf in p.chart_tfs)
     needed_min = (p.vol_sma_len + 1) * c_max + L_min + 5 \
         + max(0, (now_ms - oldest_last) // MINUTE_MS)
 
-    log.info("settings: %s", settings_text(settings).replace("\n", " | "))
-    await timed(eng.ensure_exchanges(p.exchanges, p.proxy),
-                rt["exchange_load_seconds"], "Loading exchanges")
-    log.info("%d ccxt exchange(s) ready: %s", len(eng.exchanges), ", ".join(sorted(eng.exchanges)))
-
     series_by = eng.build_sources(assets, p)
     all_series = [s for lst in series_by.values() for s in lst]
+    if not all_series:
+        log.error("LTF %s: no sources found - skipped", ltf)
+        return 0, 0, False
     ccxt_series = [s for s in all_series if s.label.endswith(("-S", "-F"))]
     tv_series = [s for s in all_series if s not in ccxt_series]
     cfd_series = [s for s in tv_series if s.label.endswith(app.TV_CFD_SUFFIX)]
     crypto_tv = [s for s in tv_series if s not in cfd_series]
-    if not all_series:
-        log.error("No sources found at all - nothing to evaluate")
-        return
 
     sem = asyncio.Semaphore(app.MAX_CONCURRENCY)
-    log.info("Downloading ~%d min of candles for %d ccxt sources...", needed_min, len(ccxt_series))
+    log.info("LTF %s: downloading ~%d min of candles for %d ccxt sources...",
+             ltf, needed_min, len(ccxt_series))
     await timed(asyncio.gather(*[app.backfill(eng.exchanges[s.ex_label], s, needed_min, sem)
                                  for s in ccxt_series if s.ex_label in eng.exchanges]),
-                rt["backfill_seconds"], "ccxt candle download")
+                prof["backfill_seconds"], f"LTF {ltf} ccxt candle download")
 
     if tv_series:
         n_crypto = min(app.TV_MAX_BARS, max(500, -(-needed_min // L_min) + 80))
         # XAU CFD needs the pre-weekend bars right after the weekly closure
         xau_break = any(app.xau_weekend_closed(now_ms - k * 30 * MINUTE_MS)[0]
                         for k in range(0, (needed_min + 60) // 30 + 2))
-        n_cfd = {}
-        for s in cfd_series:
-            n_cfd[s.label + "|" + s.symbol] = app.TV_MAX_BARS if (
-                xau_break and s.symbol == app.TV_SYMBOLS["XAU"]) else min(
-                app.TV_MAX_BARS, max(1500, n_crypto))
-        log.info("Downloading TradingView feeds: %d crypto + %d CFD sources "
-                 "(budget %ds)...", len(crypto_tv), len(cfd_series), rt["tv_seconds"])
-        await fill_tv(eng, p, crypto_tv, cfd_series, n_crypto, n_cfd, rt["tv_seconds"])
+        n_cfd = {s.label + "|" + s.symbol: (app.TV_MAX_BARS if (xau_break and s.symbol == app.TV_SYMBOLS["XAU"])
+                                            else min(app.TV_MAX_BARS, max(1500, n_crypto)))
+                 for s in cfd_series}
+        log.info("LTF %s: downloading TradingView feeds: %d crypto + %d CFD sources (budget %ds)...",
+                 ltf, len(crypto_tv), len(cfd_series), prof["tv_seconds"])
+        await fill_tv(eng, p, crypto_tv, cfd_series, n_crypto, n_cfd, prof["tv_seconds"])
         for lst in series_by.values():
             try:
                 app.rescale_tv(lst)
@@ -422,14 +485,16 @@ async def one_pass(eng, settings, state_path, dry, tg):
 
     p_probe = dataclasses.replace(p, min_exchange_count=1, min_confirm=0.0)
     total_bars = total_signals = 0
+    complete = True
     for a in assets:
         lst = series_by.get(a, [])
         if time.time() > deadline:
-            log.warning("%s: run time limit (%d min) reached - skipped, picked up next run",
-                        a, rt["max_run_minutes"])
+            log.warning("%s (LTF %s): run time limit reached - skipped, picked up next run", a, ltf)
+            complete = False
             continue
         if not lst:
-            log.warning("%s: no sources - skipped", a)
+            log.warning("%s (LTF %s): no sources - skipped", a, ltf)
+            complete = False
             continue
         coin_map = {s.label: s.coin for s in lst}
         for tf in p.chart_tfs:
@@ -450,27 +515,98 @@ async def one_pass(eng, settings, state_path, dry, tg):
                     continue
                 res = app.combine(per_ex, p, a, tf, coin_map)
                 n_bars += 1
-                pr = app.combine(per_ex, p_probe, a, tf, coin_map)
-                log.info("%s %s bar %s | %d sources | %s", a, tf,
-                         app.fmt_time(B - C_ms), res["used"], probe_text(pr["buy"], pr["sell"]))
+                pr_ = app.combine(per_ex, p_probe, a, tf, coin_map)
+                log.info("%s %s/%s bar %s | %d sources | %s", a, tf, ltf,
+                         app.fmt_time(B - C_ms), res["used"], probe_text(pr_["buy"], pr_["sell"]))
                 for side, info in app.signals_from(res):
-                    text = app.format_signal(side, a, tf, p.lower_tf, B, info)
+                    text = app.format_signal(side, a, tf, ltf, B, info)
                     log.info("SIGNAL\n%s", text)
                     if await tg_send(tg["token"], tg["chat"], text, dry, tg["proxy"]):
                         n_sig += 1
                     else:
                         log.error("Telegram delivery FAILED for the signal above")
-            log.info("CHECKED %s %s: %d closed bar(s), %d signal(s)", a, tf, n_bars, n_sig)
+                app.ledger_record(per_ex, p, a, tf, B, C_ms, res, lst, "gh")
+            log.info("CHECKED %s %s/%s: %d closed bar(s), %d signal(s)", a, tf, ltf, n_bars, n_sig)
             total_bars += n_bars
             total_signals += n_sig
-            state["last_bar"][f"{a}|{tf}"] = b_now
+            state["last_bar"][state_key(a, tf, ltf)] = b_now
             save_state(state_path, state)        # progress is kept even if a later coin fails
+    return total_bars, total_signals, complete
 
+
+# =====================================================================
+# one pass
+# =====================================================================
+async def one_pass(eng, settings, prof_name, state_path, dry, tg):
+    t0 = time.time()
+    rt = settings["runtime"]
+    prof = settings["profiles"][prof_name]
+    deadline = t0 + prof["max_run_minutes"] * 60
+    now_ms = int(time.time() * 1000)
+
+    fr = rt["first_run_tehran"]
+    if fr:
+        try:
+            fr_ms = int(datetime.strptime(fr, "%Y-%m-%d %H:%M")
+                        .replace(tzinfo=TEHRAN).timestamp() * 1000)
+        except ValueError:
+            raise SettingsError(f"[runtime].first_run_tehran '{fr}': use 'YYYY-MM-DD HH:MM'")
+        if now_ms < fr_ms:
+            log.info("Before the configured first run (%s Tehran) - nothing to do.", fr)
+            return
+
+    state = load_state(state_path)
+    first_ever = not state.get("first_done")
+    await maybe_send_test(settings, state, tg, dry)
+
+    # slow profiles: the very first run starts them at the NEXT slot, and every try is counted
+    for name, pr in settings["profiles"].items():
+        if pr["every_hours"] > 0:
+            slot = slot_start(now_ms, pr["every_hours"])
+            if first_ever:
+                state["profile_slot"].setdefault(name, slot)
+            if name == prof_name:
+                key = f"{name}|{slot}"
+                state["profile_attempts"][key] = state["profile_attempts"].get(key, 0) + 1
+            state["profile_attempts"] = {k: v for k, v in state["profile_attempts"].items()
+                                         if int(k.split("|")[1]) >= slot - 3 * pr["every_hours"] * HOUR_MS}
+    save_state(state_path, state)
+
+    log.info("=== PROFILE %s: charts %s x LTF %s | coins %s ===", prof_name,
+             ",".join(prof["chart_tfs"]), ",".join(prof["ltfs"]), ",".join(settings["assets"]))
+    base = settings["base"]
+    await timed(eng.ensure_exchanges(base.exchanges, ""), rt["exchange_load_seconds"], "Loading exchanges")
+    log.info("%d ccxt exchange(s) ready: %s", len(eng.exchanges), ", ".join(sorted(eng.exchanges)))
+    pruned = app.ledger_prune(settings["ledger"]["retention_days"]) if settings["ledger"]["enabled"] else 0
+    if pruned:
+        log.info("ledger: %d file(s) older than %d days removed", pruned, settings["ledger"]["retention_days"])
+
+    total_bars = total_signals = 0
+    all_complete = True
+    for ltf, p in prof["params"].items():
+        p.tg_token, p.tg_chat, p.proxy = tg["token"], tg["chat"], tg["proxy"]
+        p.tv_user, p.tv_pass = tg["tv_user"], tg["tv_pass"]
+        if time.time() > deadline:
+            log.warning("run time limit reached before LTF %s - picked up next run", ltf)
+            all_complete = False
+            continue
+        bars, sigs, complete = await run_ltf(eng, settings, prof, ltf, p, state, state_path,
+                                             now_ms, deadline, dry, tg)
+        total_bars += bars
+        total_signals += sigs
+        all_complete = all_complete and complete
+
+    if prof["every_hours"] > 0 and all_complete:
+        state["profile_slot"][prof_name] = slot_start(now_ms, prof["every_hours"])
+        log.info("profile %s: this slot is complete", prof_name)
+    elif prof["every_hours"] > 0:
+        log.warning("profile %s: slot NOT complete - it is tried again on the next run (max %d tries)",
+                    prof_name, MAX_SLOT_ATTEMPTS)
     state["first_done"] = True
     state["last_run_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     save_state(state_path, state)
-    log.info("DONE in %.0fs: %d bar(s) evaluated, %d signal(s).", time.time() - t0,
-             total_bars, total_signals)
+    log.info("DONE in %.0fs (profile %s): %d bar(s) evaluated, %d signal(s).", time.time() - t0,
+             prof_name, total_bars, total_signals)
 
 
 # =====================================================================
@@ -480,6 +616,10 @@ def main():
     ap.add_argument("--state", default=os.environ.get("STATE_FILE", "state/state.json"))
     ap.add_argument("--settings", default=os.environ.get("SETTINGS_FILE",
                                                          os.path.join(here, "settings.toml")))
+    ap.add_argument("--data-dir", default=os.environ.get("DATA_DIR", "data"),
+                    help="folder of the signal / price ledger (default: data)")
+    ap.add_argument("--profile", default=os.environ.get("PROFILE", "auto") or "auto",
+                    help="auto (schedule) or the name of a profile to force")
     ap.add_argument("--dry-run", action="store_true", help="log signals, send nothing")
     ap.add_argument("--check-settings", action="store_true",
                     help="validate settings.toml, print it and exit")
@@ -494,6 +634,8 @@ def main():
           "proxy": "", "tv_user": os.environ.get("TV_USER", ""), "tv_pass": os.environ.get("TV_PASS", "")}
     try:
         settings = load_settings(args.settings)
+        now_ms = int(time.time() * 1000)
+        prof_name = pick_profile(now_ms, load_state(args.state), settings, args.profile)
     except SettingsError as e:
         log.error("SETTINGS ERROR: %s", e)
         if not args.dry_run and not args.check_settings and tg["token"] and tg["chat"]:
@@ -501,34 +643,38 @@ def main():
                                 f"⚠️ VC69V5: settings.toml error - the bot did not run.\n{e}", False))
         sys.exit(2)
 
-    log.info("settings OK (%s) | telegram=%s | tradingview=%s",
+    log.info("settings OK (%s) | telegram=%s | tradingview=%s | profile this run: %s",
              os.path.basename(args.settings),
              "on" if tg["token"] and tg["chat"] and not args.dry_run else "OFF",
-             "on" if settings["tv_enabled"] else "off")
+             "on" if settings["tv_enabled"] else "off", prof_name)
     for line in settings_text(settings).splitlines():
         log.info("  %s", line)
     if args.check_settings:
         return
 
+    app.LEDGER_ENABLED = settings["ledger"]["enabled"]
+    app.LEDGER_PRICES = settings["ledger"]["record_prices"]
+    app.LEDGER_DIR = os.path.abspath(args.data_dir)
     # fail fast on blocked hosts instead of waiting minutes (GitHub runners are in the US)
     app.REQUEST_TIMEOUT_MS = 20000
     app.LOAD_RETRIES = 1
 
     code = {"v": 0}
+    limit_min = settings["profiles"][prof_name]["max_run_minutes"]
 
     def watchdog():
         log.error("WATCHDOG: the run exceeded %d minutes - stopping (progress saved so far is kept)",
-                  settings["runtime"]["max_run_minutes"] + 1)
+                  limit_min + 1)
         logging.shutdown()
         os._exit(3)
 
-    wd = threading.Timer((settings["runtime"]["max_run_minutes"] + 1) * 60, watchdog)
+    wd = threading.Timer((limit_min + 1) * 60, watchdog)
     wd.daemon = True
     wd.start()
 
     eng = app.Engine(ui=lambda kind, payload: None)
     try:
-        eng.submit(one_pass(eng, settings, args.state, args.dry_run, tg)).result()
+        eng.submit(one_pass(eng, settings, prof_name, args.state, args.dry_run, tg)).result()
     except SettingsError as e:
         log.error("SETTINGS ERROR: %s", e)
         code["v"] = 2

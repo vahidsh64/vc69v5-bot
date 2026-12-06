@@ -1535,6 +1535,172 @@ def combine(per_ex, p, asset=None, tf=None, coin_map=None):
     return res
 
 
+# =====================================================================
+# SIGNAL LEDGER  (2026-12: per-exchange quality data, shared by the Windows
+# program and the GitHub bot - same columns, so the two files can be merged)
+# =====================================================================
+# For every closed chart bar and EVERY source that passes the indicator's own
+# conditions on its own (buy% > Min Volume, buy% > active% + Different, volume
+# above its SMA) - WITHOUT the weight / exchange-count rule - one row is written
+# to data/signals_YYYY-MM-DD.csv (UTC day of the bar). "final" = 1 when the
+# combined signal of that side fired on the same bar. The reference candles of
+# every coin are written to data/prices_YYYY-MM-DD.csv, so the outcome of each
+# row (take-profit / stop-loss, same rule as trade_outcome) can be measured later.
+LEDGER_ENABLED = os.environ.get("VC69V5_LEDGER", "1") != "0"
+LEDGER_PRICES = True
+LEDGER_DIR = os.environ.get("VC69V5_LEDGER_DIR") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "data")
+LEDGER_RETENTION_DAYS = 45
+SIGNAL_LEDGER_COLS = ["ts_ms", "bar_open", "coin", "chart_tf", "lower_tf", "source", "market",
+                      "exchange", "side", "side_pct", "act_pct", "volume", "final", "origin"]
+PRICE_LEDGER_COLS = ["ts_ms", "coin", "chart_tf", "open", "high", "low", "close", "ref_source"]
+
+
+def source_flags(h, p):
+    """The indicator test of ONE source on the newest bar of its history `h`
+    (same formula as combine(), without any weight / count rule).
+    Returns None when the source did not trade, else a dict."""
+    cur = h[-1]
+    if cur is None:
+        return None
+    b, se, ba, sa = cur
+    t_vol = b + se
+    if t_vol <= 0:
+        return None
+    t_vol_a = ba + sa
+    traded = [x for x in h if x is not None]
+    vol_sma = sum(x[0] + x[1] for x in traded) / len(traded)
+    r_buy = round(b / t_vol, 2) * 100
+    r_sell = round(se / t_vol, 2) * 100
+    r_buy_a = round(ba / t_vol_a, 2) * 100 if t_vol_a > 0 else 0
+    r_sell_a = round(sa / t_vol_a, 2) * 100 if t_vol_a > 0 else 0
+    return {
+        "buy": r_buy > r_buy_a + p.different and r_buy > p.min_vol and t_vol > vol_sma,
+        "sell": r_sell > r_sell_a + p.different and r_sell > p.min_vol and t_vol > vol_sma,
+        "buy_pct": r_buy, "sell_pct": r_sell, "buy_act": r_buy_a, "sell_act": r_sell_a,
+        "vol": t_vol,
+    }
+
+
+def market_code(label):
+    """S / F (ccxt spot / futures), CFD, TVS / TVP (TradingView spot / perpetual)."""
+    if label.endswith(TV_CFD_SUFFIX):
+        return "CFD"
+    if label.endswith(TV_CRYPTO_SUFFIX_S):
+        return "TVS"
+    if label.endswith(TV_CRYPTO_SUFFIX_P):
+        return "TVP"
+    return "F" if label.endswith("-F") else "S"
+
+
+def signal_ledger_rows(per_ex, p, coin, tf, B, C_ms, finals, origin):
+    """One row per source that passes the indicator test on its own."""
+    rows = []
+    t_open = B - C_ms
+    opened = fmt_time(t_open)
+    for label, h in per_ex:
+        f = source_flags(h, p)
+        if f is None:
+            continue
+        for side, key in (("BUY", "buy"), ("SELL", "sell")):
+            if not f[key]:
+                continue
+            rows.append([t_open, opened, coin, tf, p.lower_tf, label, market_code(label),
+                         ex_of(label), side, round(f[key + "_pct"], 1), round(f[key + "_act"], 1),
+                         "%.6g" % f["vol"], 1 if side in finals else 0, origin])
+    return rows
+
+
+def price_ledger_row(lst, coin, tf, C_ms, B):
+    """The reference candle (chart timeframe) of the bar that closed at B."""
+    t_open = B - C_ms
+    for s in price_reference_order(lst):
+        ts, o, h, l, c = chart_ohlc(s, C_ms, B)
+        if ts and ts[-1] == t_open:
+            return [t_open, coin, tf, "%.10g" % o[-1], "%.10g" % h[-1], "%.10g" % l[-1],
+                    "%.10g" % c[-1], s.label]
+    return None
+
+
+def _ledger_day(ts_ms):
+    return datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def ledger_append(kind, rows):
+    """Append rows to data/<kind>_<UTC day>.csv (header on a new file);
+    rows already present (same key) are skipped, so re-evaluating a bar never duplicates."""
+    import csv
+    cols = SIGNAL_LEDGER_COLS if kind == "signals" else PRICE_LEDGER_COLS
+    names = ("ts_ms", "coin", "chart_tf", "lower_tf", "source", "side") if kind == "signals" \
+        else ("ts_ms", "coin", "chart_tf")
+    idx = [cols.index(n) for n in names]
+    by_day = {}
+    for r in rows:
+        by_day.setdefault(_ledger_day(int(r[0])), []).append(r)
+    os.makedirs(LEDGER_DIR, exist_ok=True)
+    for day, day_rows in by_day.items():
+        path = os.path.join(LEDGER_DIR, f"{kind}_{day}.csv")
+        seen = set()
+        new_file = not os.path.exists(path)
+        if not new_file:
+            with open(path, newline="", encoding="utf-8") as f:
+                rd = csv.reader(f)
+                next(rd, None)
+                for row in rd:
+                    if len(row) >= len(cols):
+                        seen.add(tuple(row[i] for i in idx))
+        out = []
+        for r in day_rows:
+            key = tuple(str(r[i]) for i in idx)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(r)
+        if not out and not new_file:
+            continue
+        with open(path, "a", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            if new_file:
+                w.writerow(cols)
+            w.writerows(out)
+
+
+def ledger_prune(days=None):
+    """Delete ledger files older than `days` (UTC day in the file name)."""
+    import re
+    keep = LEDGER_RETENTION_DAYS if days is None else days
+    if not os.path.isdir(LEDGER_DIR):
+        return 0
+    cutoff = _ledger_day(int(time.time() * 1000) - keep * 86400 * 1000)
+    n = 0
+    for name in os.listdir(LEDGER_DIR):
+        m = re.fullmatch(r"(signals|prices)_(\d{4}-\d{2}-\d{2})\.csv", name)
+        if m and m.group(2) < cutoff:
+            try:
+                os.remove(os.path.join(LEDGER_DIR, name))
+                n += 1
+            except OSError:
+                pass
+    return n
+
+
+def ledger_record(per_ex, p, coin, tf, B, C_ms, res, lst, origin):
+    """Record one evaluated bar. Never raises - the ledger must not break signals."""
+    if not LEDGER_ENABLED:
+        return
+    try:
+        finals = {side for side, _ in signals_from(res)}
+        rows = signal_ledger_rows(per_ex, p, coin, tf, B, C_ms, finals, origin)
+        if rows:
+            ledger_append("signals", rows)
+        if LEDGER_PRICES:
+            pr = price_ledger_row(lst, coin, tf, C_ms, B)
+            if pr:
+                ledger_append("prices", [pr])
+    except Exception as e:  # noqa: BLE001
+        log.warning("ledger write failed: %s", e)
+
+
 def signals_from(res):
     out = []
     if res["buy"]:
@@ -3051,6 +3217,7 @@ class Engine:
                         log.info("%s %s bar start %s | %d sources", asset, tf, fmt_time(B - C_ms), res["used"])
                         for side, info in signals_from(res):
                             await send_telegram(p, format_signal(side, asset, tf, p.lower_tf, B, info))
+                        ledger_record(per_ex, p, asset, tf, B, C_ms, res, lst, "win")
             last_b = b_now
             for s in all_series:
                 if s.label.endswith(TV_CFD_SUFFIX):
