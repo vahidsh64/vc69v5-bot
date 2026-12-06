@@ -88,7 +88,7 @@ enabled = true
 
 [exchanges]
 # صرافی‌های ccxt که نمی‌خواهید، مثلاً ["BINANCE", "BYBIT"]
-exclude = []
+exclude = ["LBANK"]
 
 [ledger]
 # دفتر سیگنال: برای هر کندل، هر منبعی که به‌تنهایی شرط اندیکاتور را داشته باشد
