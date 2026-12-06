@@ -31,9 +31,20 @@ min_weight = 10              # Min weighted confirmation به درصد (10 یع�
 show_global_signals = false  # سیگنال GLOBAL LONG / SHORT
 
 # ---------------------------------------------------------------- پروفایل سریع
+[[rule]]
+timeframes = ["3m", "15m"]
+min_exchanges = 6
+min_weight = 40
+
+[[rule]]
+timeframes = ["30m", "45m", "60m"]
+min_exchanges = 4
+min_weight = 20
+
+
 [profile.fast]
 enabled = true
-chart_timeframes = ["3m", "15m", "30m"]   # حداقل 3m
+chart_timeframes = ["3m", "15m", "30m", "45m", "60m"]   # حداقل 3m
 lower_timeframes = ["1m"]
 every_hours = 0              # 0 = در هر اجرا (هر ۱۵ دقیقه)
 first_window_min = 15        # اولین اجرا فقط کندل‌های ۱۵ دقیقه اخیر را بررسی می‌کند
@@ -47,7 +58,7 @@ tv_seconds = 300             # سقف زمان دانلود TradingView
 # ---------------------------------------------------------------- پروفایل کند
 [profile.slow]
 enabled = true
-chart_timeframes = ["60m", "120m", "180m"]
+chart_timeframes = ["60m", "120m", "180m", "240m"]
 lower_timeframes = ["3m", "5m"]           # هر تایم‌فریم چارت با هر دو LTF اجرا می‌شود (۶ ترکیب)
 every_hours = 4              # هر ۴ ساعت (به وقت تهران: ۰۰ ۰۴ ۰۸ ۱۲ ۱۶ ۲۰)
 first_window_min = 240
@@ -55,8 +66,8 @@ max_lookback_min = 1500
 max_run_minutes = 28
 backfill_seconds = 300
 tv_seconds = 420
-# min_exchanges = 2
-# min_weight = 10
+min_exchanges = 4
+min_weight = 20
 
 [assets]
 # ارزهایی که بررسی می‌شوند: BTC PEPE ZEC XAU TRX BNB
