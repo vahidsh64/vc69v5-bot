@@ -1,5 +1,6 @@
 name: vc69v5-signals
 
+# Profiles: fast (every 15 min) and slow (every 4 hours, replaces that quarter-hour run).
 # 15-minute cadence WITHOUT GitHub's unreliable "schedule" trigger:
 # every run re-dispatches itself at the end (workflow_dispatch is never skipped).
 # A scheduled "watchdog" (twice an hour) only restarts the chain if it ever died;
@@ -13,6 +14,11 @@ name: vc69v5-signals
 
 on:
   workflow_dispatch:
+    inputs:
+      profile:
+        description: "auto (schedule) / fast / slow - force a profile"
+        required: false
+        default: "auto"
   schedule:
     - cron: "7,37 * * * *"
 
@@ -27,7 +33,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 60
     env:
       TG_TOKEN: ${{ secrets.TG_TOKEN }}
       TG_CHAT: ${{ secrets.TG_CHAT }}
@@ -36,6 +42,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       RUN_ID: ${{ github.run_id }}
+      PROFILE: ${{ github.event.inputs.profile || 'auto' }}
     steps:
       - name: Watchdog (scheduled runs only)
         id: wd
@@ -78,6 +85,7 @@ jobs:
           git config user.name "vc69v5-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add state/state.json
+          if [ -d data ]; then git add -A data; fi
           git diff --cached --quiet || git commit -m "state: $(date -u '+%Y-%m-%d %H:%M UTC')"
           for i in 1 2 3; do
             git pull --rebase origin "${GITHUB_REF_NAME}" || true
