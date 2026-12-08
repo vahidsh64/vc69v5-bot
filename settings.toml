@@ -33,7 +33,7 @@ show_global_signals = false  # سیگنال GLOBAL LONG / SHORT
 # ---------------------------------------------------------------- پروفایل سریع
 [[rule]]
 timeframes = ["3m", "15m"]
-min_exchanges = 6
+min_exchanges = 8
 min_weight = 40
 
 [[rule]]
