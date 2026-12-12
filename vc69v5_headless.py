@@ -70,7 +70,9 @@ DEFAULTS = {
         "show_global_signals": False,
     },
     "runtime": {"first_run_tehran": "", "exchange_load_seconds": 150},
-    "ledger": {"enabled": True, "record_prices": True, "retention_days": 45},
+    "ledger": {"enabled": True, "record_prices": True, "retention_days": 45,
+               "reverse_research": True},
+    "trade": {"min_profit_pct": 1.0, "max_dd_pct": -10.0, "trade_bars": 1000},
 }
 PROFILE_KEYS = {
     "enabled": True,
@@ -85,6 +87,8 @@ PROFILE_KEYS = {
     "min_exchanges": None,
     "min_weight": None,
 }
+EXTRA_KEYS = {"enabled", "name", "run", "chart_timeframes", "lower_timeframes", "min_volume",
+              "different", "volume_sma_length", "source", "min_exchanges", "min_weight", "assets"}
 BUILTIN_PROFILES = {
     "fast": {},
     "slow": {"chart_timeframes": ["60m", "120m", "180m"], "lower_timeframes": ["3m", "5m"],
@@ -142,10 +146,10 @@ def load_settings(path):
         raise SettingsError(f"settings file not found: {path}")
     except tomllib.TOMLDecodeError as e:
         raise SettingsError(f"settings.toml has a syntax error: {e}")
-    unknown = set(raw) - set(DEFAULTS) - {"profile", "rule"}
+    unknown = set(raw) - set(DEFAULTS) - {"profile", "rule", "extra"}
     if unknown:
         raise SettingsError(f"unknown section(s) {sorted(unknown)} - allowed: "
-                            f"{', '.join(f'[{k}]' for k in [*DEFAULTS, 'profile.NAME', '[rule]'])}")
+                            f"{', '.join(f'[{k}]' for k in [*DEFAULTS, 'profile.NAME', '[rule]', '[extra]'])}")
 
     test_id = _table(raw, "telegram")["test_message_id"]
     if isinstance(test_id, bool) or not isinstance(test_id, int):
@@ -160,7 +164,11 @@ def load_settings(path):
     lg = _table(raw, "ledger")
     ledger = {"enabled": _bool(lg["enabled"], "[ledger].enabled"),
               "record_prices": _bool(lg["record_prices"], "[ledger].record_prices"),
-              "retention_days": _num(lg["retention_days"], "[ledger].retention_days", 1, 3650, as_int=True)}
+              "retention_days": _num(lg["retention_days"], "[ledger].retention_days", 1, 3650, as_int=True),
+              "reverse_research": _bool(lg["reverse_research"], "[ledger].reverse_research")}
+    if ledger["reverse_research"] and not (ledger["enabled"] and ledger["record_prices"]):
+        raise SettingsError("[ledger].reverse_research needs enabled = true and record_prices = true")
+    tr = _table(raw, "trade")
 
     tv_enabled = _bool(_table(raw, "tradingview")["enabled"], "[tradingview].enabled")
 
@@ -196,6 +204,9 @@ def load_settings(path):
         use_spot=mk["spot"], use_futures=mk["futures"],
         use_cfd=mk["cfd"] and tv_enabled, use_tv_spot=mk["tv_spot"] and tv_enabled,
         use_tv_perp=mk["tv_perp"] and tv_enabled,
+        min_profit_pct=_num(tr["min_profit_pct"], "[trade].min_profit_pct", 0.01, 1000),
+        max_dd_pct=_num(tr["max_dd_pct"], "[trade].max_dd_pct", -99.9, -0.01),
+        trade_bars=_num(tr["trade_bars"], "[trade].trade_bars", 1, 100000, as_int=True),
         exchanges=labels, live_assets=tuple(assets))
 
     # [[rule]]: own min_exchanges / min_weight for a group of chart timeframes
@@ -273,6 +284,68 @@ def load_settings(path):
             profiles[name] = pr
     if not profiles:
         raise SettingsError("no enabled [profile.*] section")
+    for pr in profiles.values():
+        pr["extras"] = []
+
+    # [[extra]]: additional signal sets with their OWN indicator inputs and rule. They are
+    # executed by the profile named in "run" (its schedule and its downloaded candles).
+    raw_extra = raw.get("extra", [])
+    if not isinstance(raw_extra, list):
+        raise SettingsError("use [[extra]] sections (double brackets)")
+    seen_names = set()
+    for i, t in enumerate(raw_extra, 1):
+        where = f"[[extra]] #{i}"
+        if not isinstance(t, dict):
+            raise SettingsError(f"{where} must be a table")
+        bad = set(t) - EXTRA_KEYS
+        if bad:
+            raise SettingsError(f"{where}: unknown setting(s) {sorted(bad)} - allowed: "
+                                f"{', '.join(sorted(EXTRA_KEYS))}")
+        if not _bool(t.get("enabled", True), f"{where}.enabled"):
+            continue
+        name = t.get("name")
+        if not isinstance(name, str) or not name or not all(c.isalnum() or c in "-_" for c in name):
+            raise SettingsError(f"{where}.name: use letters, digits, - or _ (for example mid8)")
+        if name in seen_names or name in BUILTIN_PROFILES:
+            raise SettingsError(f"{where}.name: '{name}' is used twice (or is a profile name)")
+        seen_names.add(name)
+        where = f"[[extra]] {name}"
+        run = t.get("run")
+        if run not in profiles:
+            raise SettingsError(f"{where}.run: must be an enabled profile ({', '.join(profiles)})")
+        e_tfs = tuple(_tf_list(t.get("chart_timeframes"), f"{where}.chart_timeframes"))
+        e_ltfs = tuple(_tf_list(t.get("lower_timeframes"), f"{where}.lower_timeframes"))
+        missing = [x for x in e_ltfs if x not in profiles[run]["ltfs"]]
+        if missing:
+            raise SettingsError(f"{where}.lower_timeframes: {missing} is not a lower timeframe of "
+                                f"profile '{run}' ({', '.join(profiles[run]['ltfs'])})")
+        e_assets = [str(a).upper() for a in t.get("assets", assets)]
+        bad = [a for a in e_assets if a not in assets]
+        if bad:
+            raise SettingsError(f"{where}.assets: {bad} are not in [assets].list")
+        if t.get("source", base.source) not in app.SOURCES:
+            raise SettingsError(f"{where}.source: choose from {', '.join(app.SOURCES)}")
+        me_e = _num(t["min_exchanges"], f"{where}.min_exchanges", 1, 100, as_int=True) \
+            if "min_exchanges" in t else base.min_exchange_count
+        mw_e = _num(t["min_weight"], f"{where}.min_weight", 0, 100) / 100.0 \
+            if "min_weight" in t else base.min_confirm
+        ex = {"name": name, "run": run, "tfs": e_tfs, "ltfs": e_ltfs, "assets": e_assets, "params": {}}
+        for ltf in e_ltfs:
+            pe = dataclasses.replace(
+                base, chart_tfs=e_tfs, lower_tf=ltf, source=t.get("source", base.source),
+                different=_num(t["different"], f"{where}.different", 1, 100, as_int=True)
+                if "different" in t else base.different,
+                min_vol=_num(t["min_volume"], f"{where}.min_volume", 55, 100, as_int=True)
+                if "min_volume" in t else base.min_vol,
+                vol_sma_len=_num(t["volume_sma_length"], f"{where}.volume_sma_length", 1, 200, as_int=True)
+                if "volume_sma_length" in t else base.vol_sma_len,
+                min_exchange_count=me_e, min_confirm=mw_e, live_assets=tuple(e_assets))
+            try:
+                pe.validate()
+            except ValueError as err:
+                raise SettingsError(f"{where} (LTF {ltf}): {err}")
+            ex["params"][ltf] = pe
+        profiles[run]["extras"].append(ex)
     if not tv_enabled and (mk["cfd"] or mk["tv_spot"] or mk["tv_perp"]):
         log.info("[tradingview] is off - CFD / TV-spot / TV-perp markets are not used")
     return {"telegram": {"test_message_id": test_id}, "runtime": rt, "tv_enabled": tv_enabled,
@@ -296,6 +369,11 @@ def settings_text(s):
             groups.setdefault((me_, round(mw_ * 100)), []).append(tf_)
         for (me_, mw_), tfs_ in groups.items():
             lines.append(f"   {','.join(tfs_)}: >= {me_} exchanges holding >= {mw_}%")
+        for ex in pr["extras"]:
+            pe = next(iter(ex["params"].values()))
+            lines.append(f"   + set {ex['name']}: charts {','.join(ex['tfs'])} x LTF {','.join(ex['ltfs'])} | "
+                         f"Min Volume {pe.min_vol}, >= {pe.min_exchange_count} exchanges holding "
+                         f">= {round(pe.min_confirm * 100)}%")
     return "\n".join(lines)
 
 
@@ -331,7 +409,10 @@ def pick_profile(now_ms, state, settings, forced="auto"):
     return next(iter(profiles))
 
 
-def state_key(asset, tf, ltf):
+def state_key(asset, tf, ltf, suffix=""):
+    """Profile signals keep their old keys; extra signal sets add |name."""
+    if suffix:
+        return f"{asset}|{tf}|{ltf}{suffix}"
     return f"{asset}|{tf}" if ltf == "1m" else f"{asset}|{tf}|{ltf}"
 
 
@@ -340,7 +421,8 @@ def state_key(asset, tf, ltf):
 # =====================================================================
 def _fresh_state():
     return {"v": STATE_VERSION, "last_bar": {}, "first_done": False, "last_run_utc": None,
-            "test_id": None, "profile_slot": {}, "profile_attempts": {}}
+            "test_id": None, "profile_slot": {}, "profile_attempts": {},
+            "rev_pending": []}
 
 
 def load_state(path):
@@ -468,26 +550,38 @@ def probe_text(res_buy, res_sell):
 # one lower-timeframe pass of a profile
 # =====================================================================
 async def run_ltf(eng, settings, prof, ltf, p, state, state_path, now_ms, deadline, dry, tg):
-    """Download + evaluate every (coin, chart tf) of the profile for ONE lower timeframe.
-    Returns (bars, signals, complete)."""
+    """Download + evaluate, for ONE lower timeframe, the profile's own signals and every
+    extra signal set ([[extra]]) that runs on it. Returns (bars, signals, complete)."""
     assets = settings["assets"]
     L_min = app.parse_tf_minutes(ltf)
     L_ms = L_min * MINUTE_MS
-    c_max = max(app.parse_tf_minutes(t) for t in p.chart_tfs)
 
-    def first_last(a, tf):
+    # evaluation groups: the profile itself + the extra sets
+    groups = [{"name": prof["name"], "p": p, "assets": assets, "origin": "gh", "suffix": "",
+               "tag": None, "rule": (lambda tf: prof["eff"][tf])}]
+    for ex in prof["extras"]:
+        if ltf in ex["params"]:
+            pe = ex["params"][ltf]
+            groups.append({"name": ex["name"], "p": pe, "assets": ex["assets"],
+                           "origin": "gh-" + ex["name"], "suffix": "|" + ex["name"], "tag": ex["name"],
+                           "rule": (lambda me, mw: (lambda tf: (me, mw)))(pe.min_exchange_count, pe.min_confirm)})
+    union_assets = [a for a in assets if any(a in g["assets"] for g in groups)]
+    c_max = max(app.parse_tf_minutes(t) for g in groups for t in g["p"].chart_tfs)
+    sma_max = max(g["p"].vol_sma_len for g in groups)
+
+    def first_last(g, a, tf):
         C = app.parse_tf_minutes(tf) * MINUTE_MS
-        last = state["last_bar"].get(state_key(a, tf, ltf))
+        last = state["last_bar"].get(state_key(a, tf, ltf, g["suffix"]))
         if last is None:                         # first run: only a short window
             last = (now_ms - prof["first_window_min"] * MINUTE_MS) // C * C
         cap = (now_ms - prof["max_lookback_min"] * MINUTE_MS) // C * C
         return max(int(last), cap)               # a stale state never floods Telegram
 
-    oldest_last = min(first_last(a, tf) for a in assets for tf in p.chart_tfs)
-    needed_min = (p.vol_sma_len + 1) * c_max + L_min + 5 \
+    oldest_last = min(first_last(g, a, tf) for g in groups for a in g["assets"] for tf in g["p"].chart_tfs)
+    needed_min = (sma_max + 1) * c_max + L_min + 5 \
         + max(0, (now_ms - oldest_last) // MINUTE_MS)
 
-    series_by = eng.build_sources(assets, p)
+    series_by = eng.build_sources(union_assets, p)
     all_series = [s for lst in series_by.values() for s in lst]
     if not all_series:
         log.error("LTF %s: no sources found - skipped", ltf)
@@ -498,8 +592,8 @@ async def run_ltf(eng, settings, prof, ltf, p, state, state_path, now_ms, deadli
     crypto_tv = [s for s in tv_series if s not in cfd_series]
 
     sem = asyncio.Semaphore(app.MAX_CONCURRENCY)
-    log.info("LTF %s: downloading ~%d min of candles for %d ccxt sources...",
-             ltf, needed_min, len(ccxt_series))
+    log.info("LTF %s: downloading ~%d min of candles for %d ccxt sources (%s)...", ltf, needed_min,
+             len(ccxt_series), " + ".join(g["name"] for g in groups))
     await timed(asyncio.gather(*[app.backfill(eng.exchanges[s.ex_label], s, needed_min, sem)
                                  for s in ccxt_series if s.ex_label in eng.exchanges]),
                 prof["backfill_seconds"], f"LTF {ltf} ccxt candle download")
@@ -521,57 +615,66 @@ async def run_ltf(eng, settings, prof, ltf, p, state, state_path, now_ms, deadli
             except Exception as e:  # noqa: BLE001
                 log.warning("rescale_tv failed: %s", e)
 
-    p_probe = dataclasses.replace(p, min_exchange_count=1, min_confirm=0.0)
+    reverse_on = settings["ledger"]["enabled"] and settings["ledger"]["reverse_research"]
     total_bars = total_signals = 0
     complete = True
-    for a in assets:
-        lst = series_by.get(a, [])
-        if time.time() > deadline:
-            log.warning("%s (LTF %s): run time limit reached - skipped, picked up next run", a, ltf)
-            complete = False
-            continue
-        if not lst:
-            log.warning("%s (LTF %s): no sources - skipped", a, ltf)
-            complete = False
-            continue
-        coin_map = {s.label: s.coin for s in lst}
-        for tf in p.chart_tfs:
-            C_ms = app.parse_tf_minutes(tf) * MINUTE_MS
-            b_now = now_ms // C_ms * C_ms        # close time of the newest closed bar
-            last = first_last(a, tf)
-            n_bars = n_sig = 0
-            me_tf, mw_tf = prof["eff"][tf]
-            p_tf = dataclasses.replace(p, min_exchange_count=me_tf, min_confirm=mw_tf)
-            for B in range(last + C_ms, b_now + 1, C_ms):
-                xau_closed = a == "XAU" and app.xau_weekend_closed(B)[0]
-                per_ex = []
-                for s in lst:
-                    if xau_closed and s.label.endswith(app.TV_CFD_SUFFIX):
-                        continue                 # gold CFD session closed (weekend)
-                    h = app.source_hist(s, B, C_ms, L_ms, p)
-                    if h is not None:
-                        per_ex.append((s.label, h))
-                if not per_ex:
-                    continue
-                res = app.combine(per_ex, p_tf, a, tf, coin_map)
-                n_bars += 1
-                pr_ = app.combine(per_ex, p_probe, a, tf, coin_map)
-                log.info("%s %s/%s bar %s | %d sources | need %d ex & %d%% | %s", a, tf, ltf,
-                         app.fmt_time(B - C_ms), res["used"], me_tf, round(mw_tf * 100),
-                         probe_text(pr_["buy"], pr_["sell"]))
-                for side, info in app.signals_from(res):
-                    text = app.format_signal(side, a, tf, ltf, B, info)
-                    log.info("SIGNAL\n%s", text)
-                    if await tg_send(tg["token"], tg["chat"], text, dry, tg["proxy"]):
-                        n_sig += 1
-                    else:
-                        log.error("Telegram delivery FAILED for the signal above")
-                app.ledger_record(per_ex, p, a, tf, B, C_ms, res, lst, "gh")
-            log.info("CHECKED %s %s/%s: %d closed bar(s), %d signal(s)", a, tf, ltf, n_bars, n_sig)
-            total_bars += n_bars
-            total_signals += n_sig
-            state["last_bar"][state_key(a, tf, ltf)] = b_now
-            save_state(state_path, state)        # progress is kept even if a later coin fails
+    for g in groups:
+        gp = g["p"]
+        p_probe = dataclasses.replace(gp, min_exchange_count=1, min_confirm=0.0)
+        label = f" [{g['tag']}]" if g["tag"] else ""
+        for a in g["assets"]:
+            lst = series_by.get(a, [])
+            if time.time() > deadline:
+                log.warning("%s (LTF %s)%s: run time limit reached - skipped, picked up next run", a, ltf, label)
+                complete = False
+                continue
+            if not lst:
+                log.warning("%s (LTF %s)%s: no sources - skipped", a, ltf, label)
+                complete = False
+                continue
+            coin_map = {s.label: s.coin for s in lst}
+            for tf in gp.chart_tfs:
+                C_ms = app.parse_tf_minutes(tf) * MINUTE_MS
+                b_now = now_ms // C_ms * C_ms        # close time of the newest closed bar
+                last = first_last(g, a, tf)
+                n_bars = n_sig = 0
+                me_tf, mw_tf = g["rule"](tf)
+                p_tf = dataclasses.replace(gp, min_exchange_count=me_tf, min_confirm=mw_tf)
+                for B in range(last + C_ms, b_now + 1, C_ms):
+                    xau_closed = a == "XAU" and app.xau_weekend_closed(B)[0]
+                    per_ex = []
+                    for s in lst:
+                        if xau_closed and s.label.endswith(app.TV_CFD_SUFFIX):
+                            continue                 # gold CFD session closed (weekend)
+                        h = app.source_hist(s, B, C_ms, L_ms, gp)
+                        if h is not None:
+                            per_ex.append((s.label, h))
+                    if not per_ex:
+                        continue
+                    res = app.combine(per_ex, p_tf, a, tf, coin_map)
+                    n_bars += 1
+                    pr_ = app.combine(per_ex, p_probe, a, tf, coin_map)
+                    log.info("%s %s/%s%s bar %s | %d sources | need %d ex & %d%% | %s", a, tf, ltf, label,
+                             app.fmt_time(B - C_ms), res["used"], me_tf, round(mw_tf * 100),
+                             probe_text(pr_["buy"], pr_["sell"]))
+                    for side, info in app.signals_from(res):
+                        text = app.format_signal(side, a, tf, ltf, B, info)
+                        if g["tag"]:
+                            text += f"\nSet: {g['tag']}"
+                        log.info("SIGNAL\n%s", text)
+                        if await tg_send(tg["token"], tg["chat"], text, dry, tg["proxy"]):
+                            n_sig += 1
+                        else:
+                            log.error("Telegram delivery FAILED for the signal above")
+                        if reverse_on and side in ("BUY", "SELL"):
+                            state["rev_pending"].append({"coin": a, "tf": tf, "ltf": ltf, "side": side,
+                                                         "B": B, "C": C_ms, "origin": g["origin"]})
+                    app.ledger_record(per_ex, gp, a, tf, B, C_ms, res, lst, g["origin"])
+                log.info("CHECKED %s %s/%s%s: %d closed bar(s), %d signal(s)", a, tf, ltf, label, n_bars, n_sig)
+                total_bars += n_bars
+                total_signals += n_sig
+                state["last_bar"][state_key(a, tf, ltf, g["suffix"])] = b_now
+                save_state(state_path, state)        # progress is kept even if a later coin fails
     return total_bars, total_signals, complete
 
 
@@ -613,8 +716,9 @@ async def one_pass(eng, settings, prof_name, state_path, dry, tg):
                                          if int(k.split("|")[1]) >= slot - 3 * pr["every_hours"] * HOUR_MS}
     save_state(state_path, state)
 
-    log.info("=== PROFILE %s: charts %s x LTF %s | coins %s ===", prof_name,
-             ",".join(prof["chart_tfs"]), ",".join(prof["ltfs"]), ",".join(settings["assets"]))
+    log.info("=== PROFILE %s: charts %s x LTF %s | coins %s | extra sets: %s ===", prof_name,
+             ",".join(prof["chart_tfs"]), ",".join(prof["ltfs"]), ",".join(settings["assets"]),
+             ",".join(e["name"] for e in prof["extras"]) or "none")
     base = settings["base"]
     await timed(eng.ensure_exchanges(base.exchanges, ""), rt["exchange_load_seconds"], "Loading exchanges")
     log.info("%d ccxt exchange(s) ready: %s", len(eng.exchanges), ", ".join(sorted(eng.exchanges)))
@@ -637,6 +741,12 @@ async def one_pass(eng, settings, prof_name, state_path, dry, tg):
         total_signals += sigs
         all_complete = all_complete and complete
 
+    if settings["ledger"]["enabled"] and settings["ledger"]["reverse_research"]:
+        state["rev_pending"], new_rows = app.reverse_process_pending(
+            state.get("rev_pending", []), int(time.time() * 1000))
+        n_upd = app.reverse_update(base, int(time.time() * 1000))
+        log.info("reverse research: %d new reverse position(s), %d row(s) updated, %d signal(s) "
+                 "waiting for their next candle", len(new_rows), n_upd, len(state["rev_pending"]))
     if prof["every_hours"] > 0 and all_complete:
         state["profile_slot"][prof_name] = slot_start(now_ms, prof["every_hours"])
         log.info("profile %s: this slot is complete", prof_name)

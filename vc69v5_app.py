@@ -192,7 +192,8 @@ EXCHANGES = [
     ("BINGX", ["bingx"]),              # 11
     ("BITRUE", ["bitrue"]),            # 12
     ("HTX", ["htx", "huobi"]),         # 13
-    ("LBANK", ["lbank"]),              # 14
+    # LBANK removed from ccxt (user request 2026-12): its futures pairs return
+    # "Invalid Trading Pair"; the TradingView LBANK feeds are unaffected
     ("ASTER", ["aster"]),              # 15
     ("KUCOIN", ["kucoin"]),            # 16 (current ccxt serves spot AND futures)
     ("BLOFIN", ["blofin"]),            # 17
@@ -466,8 +467,10 @@ TV_CRYPTO_SYMBOLS = {"BTC": ["BTCUSDT", "BTCUSDT.P"],
                      "ZEC": ["ZECUSDT", "ZECUSDT.P"],
                      "TRX": ["TRXUSDT", "TRXUSDT.P"],
                      "BNB": ["BNBUSDT", "BNBUSDT.P"],
-                     # gold basket: the 24/7 gold perpetual + tokenized gold
-                     "XAU": ["XAUUSDT.P", "PAXGUSDT"]}
+                     # gold basket (user request 2026-12): ONLY the gold perpetual
+                     # here (XAUUSDT.P); PAXGUSDT spot feeds were removed. The
+                     # XAUT / PAXG perpetuals come from the ccxt swap markets.
+                     "XAU": ["XAUUSDT.P"]}
 TV_SCAN_DATE = "2026-11-08"   # scanner date of the BTC/PEPE/ZEC lists
 TV_SCAN_DATES = {"XAUUSDT.P": "2026-11-24",   # gold lists (scan_gold_tv.py)
                  "PAXGUSDT": "2026-11-24",
@@ -1630,9 +1633,11 @@ def ledger_append(kind, rows):
     """Append rows to data/<kind>_<UTC day>.csv (header on a new file);
     rows already present (same key) are skipped, so re-evaluating a bar never duplicates."""
     import csv
-    cols = SIGNAL_LEDGER_COLS if kind == "signals" else PRICE_LEDGER_COLS
-    names = ("ts_ms", "coin", "chart_tf", "lower_tf", "source", "side") if kind == "signals" \
-        else ("ts_ms", "coin", "chart_tf")
+    cols = {"signals": SIGNAL_LEDGER_COLS, "prices": PRICE_LEDGER_COLS,
+            "reverse": REVERSE_COLS}[kind]
+    names = {"signals": ("ts_ms", "coin", "chart_tf", "lower_tf", "source", "side", "origin"),
+             "prices": ("ts_ms", "coin", "chart_tf"),
+             "reverse": ("ts_ms", "coin", "chart_tf", "lower_tf", "signal_side", "origin")}[kind]
     idx = [cols.index(n) for n in names]
     by_day = {}
     for r in rows:
@@ -1674,7 +1679,7 @@ def ledger_prune(days=None):
     cutoff = _ledger_day(int(time.time() * 1000) - keep * 86400 * 1000)
     n = 0
     for name in os.listdir(LEDGER_DIR):
-        m = re.fullmatch(r"(signals|prices)_(\d{4}-\d{2}-\d{2})\.csv", name)
+        m = re.fullmatch(r"(signals|prices|reverse)_(\d{4}-\d{2}-\d{2})\.csv", name)
         if m and m.group(2) < cutoff:
             try:
                 os.remove(os.path.join(LEDGER_DIR, name))
@@ -1699,6 +1704,154 @@ def ledger_record(per_ex, p, coin, tf, B, C_ms, res, lst, origin):
                 ledger_append("prices", [pr])
     except Exception as e:  # noqa: BLE001
         log.warning("ledger write failed: %s", e)
+
+
+# ---------------------------------------------------------------------
+# REVERSE-POSITION RESEARCH (live bot; the history columns are in compute_history)
+# ---------------------------------------------------------------------
+# A final BUY/SELL signal is followed by a candle of the OPPOSITE colour on the
+# price reference (BUY then red, SELL then green): the bot "enters" the OPPOSITE
+# position at the close of that next candle and tracks it with the normal
+# take-profit / drawdown rule (trade_outcome). One row per event in
+# data/reverse_YYYY-MM-DD.csv; the result columns are completed on later runs
+# from the reference candles of data/prices_*.csv.
+REVERSE_COLS = ["ts_ms", "bar_open", "coin", "chart_tf", "lower_tf", "signal_side",
+                "reverse_side", "next_open", "next_close", "entry_price", "entry_ts_ms",
+                "max_profit_pct", "max_dd_pct", "result", "status", "origin"]
+REVERSE_MAX_DAYS = 14          # a row is closed after this many days even without a result
+
+
+def reverse_side_for(side, o, c):
+    """Opposite position when the next candle has the opposite colour, else None."""
+    if side == "BUY" and c < o:
+        return "SELL"
+    if side == "SELL" and c > o:
+        return "BUY"
+    return None
+
+
+def _ledger_files(kind):
+    import re
+    out = []
+    if os.path.isdir(LEDGER_DIR):
+        for name in sorted(os.listdir(LEDGER_DIR)):
+            m = re.fullmatch(kind + r"_(\d{4}-\d{2}-\d{2})\.csv", name)
+            if m:
+                out.append((m.group(1), os.path.join(LEDGER_DIR, name)))
+    return out
+
+
+def load_price_candles(coin, tf, since_ms):
+    """Reference candles of (coin, chart tf) from data/prices_*.csv, oldest first:
+    (ts, open, high, low, close)."""
+    since_day = _ledger_day(since_ms)
+    cand = {}
+    for day, path in _ledger_files("prices"):
+        if day < since_day:
+            continue
+        with open(path, newline="", encoding="utf-8") as f:
+            rd = csv.reader(f)
+            next(rd, None)
+            for r in rd:
+                if len(r) >= 7 and r[1] == coin and r[2] == tf:
+                    try:
+                        cand[int(r[0])] = (float(r[3]), float(r[4]), float(r[5]), float(r[6]))
+                    except ValueError:
+                        pass
+    ts = sorted(cand)
+    return ts, [cand[t][0] for t in ts], [cand[t][1] for t in ts], \
+        [cand[t][2] for t in ts], [cand[t][3] for t in ts]
+
+
+def reverse_process_pending(pending, now_ms):
+    """pending = [{coin, tf, ltf, side, B, C}], B = CLOSE time of the signal candle.
+    When the next candle (start B) has closed, decide the reverse position and write
+    its row. Returns (still_pending, new_rows). Never raises."""
+    keep, rows = [], []
+    try:
+        due = [it for it in pending if now_ms >= int(it["B"]) + int(it["C"])]
+        keep = [it for it in pending if it not in due]
+        cache = {}
+        since = min((int(it["B"]) for it in due), default=now_ms) - 86400000
+        for it in due:
+            B, C = int(it["B"]), int(it["C"])
+            key = (it["coin"], it["tf"])
+            if key not in cache:
+                cache[key] = load_price_candles(it["coin"], it["tf"], since)
+            ts, ro, rh, rl, rc = cache[key]
+            i = bisect_left(ts, B)
+            if i >= len(ts) or ts[i] != B:           # the next candle is not recorded (yet)
+                if now_ms - (B + C) < 12 * 3600 * 1000:
+                    keep.append(it)
+                continue
+            rside = reverse_side_for(it["side"], ro[i], rc[i])
+            if rside is None:
+                continue
+            rows.append([B - C, fmt_time(B - C), it["coin"], it["tf"], it["ltf"], it["side"],
+                         rside, "%.10g" % ro[i], "%.10g" % rc[i], "%.10g" % rc[i], B + C,
+                         "", "", "", "open", it.get("origin", "gh")])
+        if rows:
+            ledger_append("reverse", rows)
+    except Exception as e:  # noqa: BLE001
+        log.warning("reverse research (new rows) failed: %s", e)
+        keep = list(pending)
+    return keep, rows
+
+
+def reverse_update(p, now_ms):
+    """Complete the max profit / max drawdown / result of every open reverse row from
+    the reference candles in data/prices_*.csv. Returns the number of rows changed."""
+    changed_rows = 0
+    try:
+        cache = {}
+        since = now_ms - (REVERSE_MAX_DAYS + 2) * 86400000
+        for day, path in _ledger_files("reverse"):
+            with open(path, newline="", encoding="utf-8") as f:
+                rows = list(csv.reader(f))
+            if len(rows) < 2:
+                continue
+            head, body = rows[0], rows[1:]
+            ix = {n: head.index(n) for n in REVERSE_COLS if n in head}
+            if len(ix) < len(REVERSE_COLS):
+                continue
+            dirty = False
+            for r in body:
+                if len(r) < len(REVERSE_COLS) or r[ix["status"]] != "open":
+                    continue
+                coin, tf = r[ix["coin"]], r[ix["chart_tf"]]
+                C = parse_tf_minutes(tf) * MINUTE_MS
+                entry_ts = int(r[ix["entry_ts_ms"]])
+                age = now_ms - entry_ts
+                key = (coin, tf)
+                if key not in cache:
+                    ts, ro, rh, rl, rc = load_price_candles(coin, tf, since)
+                    cache[key] = (ts, {t: k for k, t in enumerate(ts)}, rh, rl, rc)
+                ts, rm, rh, rl, rc = cache[key]
+                close, mfe, mdd, verdict = trade_outcome(
+                    rm, rh, rl, rc, r[ix["reverse_side"]], entry_ts, C, p)
+                if close == "":                      # the entry candle is not in the ledger
+                    if age > 12 * 3600 * 1000:
+                        r[ix["status"]] = "nodata"
+                        dirty = True
+                        changed_rows += 1
+                    continue
+                n_after = len(ts) - bisect_left(ts, entry_ts)
+                done = verdict in ("WIN", "LOSS") or n_after >= p.trade_bars \
+                    or age > REVERSE_MAX_DAYS * 86400000
+                new = [str(mfe), str(mdd), verdict, "done" if done else "open"]
+                old = [r[ix["max_profit_pct"]], r[ix["max_dd_pct"]], r[ix["result"]], r[ix["status"]]]
+                if new != old:
+                    r[ix["max_profit_pct"]], r[ix["max_dd_pct"]], r[ix["result"]], r[ix["status"]] = new
+                    dirty = True
+                    changed_rows += 1
+            if dirty:
+                tmp = path + ".tmp"
+                with open(tmp, "w", newline="", encoding="utf-8") as f:
+                    csv.writer(f).writerows([head] + body)
+                os.replace(tmp, path)
+    except Exception as e:  # noqa: BLE001
+        log.warning("reverse research (update) failed: %s", e)
+    return changed_rows
 
 
 def signals_from(res):
@@ -1832,6 +1985,47 @@ def history_assets_for(p):
     return list(ASSETS)
 
 
+PRICE_REF_MAX_DEV = 0.004      # a reference may deviate at most 0.4% from the consensus
+PRICE_REF_SAMPLES = 30         # sample times used for the consensus (cheap)
+
+
+def price_consensus_dev(sources):
+    """{id(source): median |close / consensus - 1|}. The consensus is the median close
+    of all sources at the same sample times, spread over the period most of the
+    sources cover. About PRICE_REF_SAMPLES x number-of-sources look-ups only."""
+    from bisect import bisect_right
+    have = [s for s in sources if len(s.ts)]
+    if len(have) < 4:
+        return {}
+    t_end = max(s.ts[-1] for s in have)
+    t_lo = sorted(s.ts[0] for s in have)[len(have) // 2]       # covered by half of the sources
+    if t_end - t_lo < 3600 * 1000:
+        t_lo = t_end - 6 * 3600 * 1000
+    n = PRICE_REF_SAMPLES
+    devs = {id(s): [] for s in have}
+    for k in range(n):
+        t = t_lo + (t_end - t_lo) * k / (n - 1)
+        cl = []
+        for s in have:
+            i = bisect_right(s.ts, t) - 1
+            if i < 0 or t - s.ts[i] > 2 * max(getattr(s, "bar_min", 1), 1) * 60000:
+                continue
+            if s.c[i] > 0:
+                cl.append((s, s.c[i]))
+        if len(cl) < 4:
+            continue
+        vals = sorted(c for _, c in cl)
+        med = vals[len(vals) // 2] if len(vals) % 2 else (vals[len(vals) // 2 - 1] + vals[len(vals) // 2]) / 2
+        for s, c in cl:
+            devs[id(s)].append(abs(c / med - 1.0))
+    out = {}
+    for key, v in devs.items():
+        if len(v) >= 5:
+            v.sort()
+            out[key] = v[len(v) // 2]
+    return out
+
+
 def price_reference_order(sources):
     """Price-reference ranking of the trade simulation (user request
     2026-12-01): the source whose downloaded candle data reaches FURTHEST
@@ -1849,7 +2043,14 @@ def price_reference_order(sources):
     tied = [s for s in have if first[id(s)] <= oldest + 3600 * 1000]
     rest = sorted((s for s in have if first[id(s)] > oldest + 3600 * 1000),
                   key=lambda s: first[id(s)])
-    return tied + rest
+    ordered = tied + rest
+    # 2026-12: a reference whose price is far from the real market (seen with ZEC)
+    # is moved to the END of the list; sources close to the consensus keep the order.
+    dev = price_consensus_dev(have)
+    good = [s for s in ordered if dev.get(id(s), 0.0) <= PRICE_REF_MAX_DEV]
+    bad = sorted((s for s in ordered if dev.get(id(s), 0.0) > PRICE_REF_MAX_DEV),
+                 key=lambda s: dev[id(s)])
+    return good + bad
 
 
 def trade_outcome(ref_map, ref_h, ref_l, ref_c, side, B, C_ms, p):
@@ -1938,8 +2139,8 @@ def compute_history(sources, asset, p, now_ms):
 
         def ref_data(i, _c=ref_cache, _C=C_ms):
             if i not in _c:
-                rts, _ro, rh, rl, rc = chart_ohlc(ref_order[i], _C, now_ms)
-                _c[i] = ({t: k for k, t in enumerate(rts)}, rh, rl, rc)
+                rts, ro, rh, rl, rc = chart_ohlc(ref_order[i], _C, now_ms)
+                _c[i] = ({t: k for k, t in enumerate(rts)}, rh, rl, rc, ro)
             return _c[i]
         stats = []
         for s in sources:
@@ -1961,12 +2162,23 @@ def compute_history(sources, asset, p, now_ms):
                 continue
             for side, info in signals_from(combine(per_ex, p, asset, tf, coin_map)):
                 close = mfe = mdd = verdict = ""
+                rev_profit = rev_dd = ""
                 for ri in range(len(ref_order)):      # oldest source first
-                    rm, rh, rl, rc = ref_data(ri)
+                    rm, rh, rl, rc, ro = ref_data(ri)
                     close, mfe, mdd, verdict = trade_outcome(
                         rm, rh, rl, rc, side, B, C_ms, p)
                     if close != "":                   # reference had the candle
                         break
+                # reverse position (user request 2026-12): the candle right AFTER the
+                # signal candle has the OPPOSITE colour (BUY then red / SELL then
+                # green) -> enter the OPPOSITE position at the close of that candle;
+                # same take-profit / drawdown rule, scanned from the candle after it
+                if close != "" and side in ("BUY", "SELL"):
+                    kn = rm.get(B)
+                    rside = reverse_side_for(side, ro[kn], rc[kn]) if kn is not None else None
+                    if rside:
+                        _c2, rev_profit, rev_dd, _v2 = trade_outcome(
+                            rm, rh, rl, rc, rside, B + C_ms, C_ms, p)
                 rows.append({
                     # display the bar START (open) time; ts stays the close time
                     "time": fmt_time(B - C_ms), "ts": B, "asset": asset, "chart_tf": tf,
@@ -1994,6 +2206,8 @@ def compute_history(sources, asset, p, now_ms):
                     "max_profit": mfe,
                     "max_dd": mdd,
                     "result": verdict,
+                    "rev_profit": rev_profit,
+                    "rev_dd": rev_dd,
                     "exchanges": ", ".join(info["names"]) if info else "",
                 })
     rows.sort(key=lambda r: (r["ts"], r["chart_tf"]))
@@ -2032,6 +2246,11 @@ EXCEL_COLS = [
     ("max profit %", "max_profit", 10),
     ("max drawdown %", "max_dd", 10),
     ("result", "result", 10),
+    # user request 2026-12: reverse position - only filled when the candle after
+    # the signal candle has the opposite colour: best / worst excursion (percent)
+    # of the OPPOSITE position entered at the close of that candle
+    ("reverse max profit %", "rev_profit", 12),
+    ("reverse max drawdown %", "rev_dd", 12),
     ("exchanges", "exchanges", 80),
 ]
 
@@ -2318,6 +2537,13 @@ def find_markets(ex, asset, use_spot=True, use_futures=True):
 # ---------------------------------------------------------------------
 # Gold basket discovery (the XAU coin scans EVERY gold market there is)
 # ---------------------------------------------------------------------
+# Gold basket restriction (user request 2026-12, for a lighter program): the XAU
+# coin keeps ONLY XAUUSD (CFD) + the perpetuals XAUUSDT.P / XAUTUSDT.P /
+# PAXGUSDT.P. Gold SPOT markets and every other gold token (XAUM, ...) are dropped.
+GOLD_KEEP_BASES = ("XAU", "XAUT", "PAXG")
+GOLD_SPOT_ENABLED = False
+
+
 def is_gold_base(base):
     """True for gold tokens: contains 'XAU' (XAU, XAUT, XAUM, ...) or starts
     with 'PAXG'. Leveraged tokens (XAU3L / XAU5S / PAXG3L / ...) are excluded -
@@ -2346,9 +2572,9 @@ def find_gold_markets(ex, use_spot=True, use_futures=True):
         if m.get("active") is False or m.get("quote") != QUOTE:
             continue
         base = m.get("base") or ""
-        if not is_gold_base(base):
+        if not is_gold_base(base) or base not in GOLD_KEEP_BASES:
             continue
-        if use_spot and m.get("spot"):
+        if GOLD_SPOT_ENABLED and use_spot and m.get("spot"):
             slot = out.setdefault(base, {"spot": None, "futures": None})
             if slot["spot"] is None:
                 slot["spot"] = (sym, 1.0)

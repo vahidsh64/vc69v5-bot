@@ -30,21 +30,26 @@ min_exchanges = 2            # Minimum Exchange Count
 min_weight = 10              # Min weighted confirmation به درصد (10 یعنی 10٪)
 show_global_signals = false  # سیگنال GLOBAL LONG / SHORT
 
-# ---------------------------------------------------------------- پروفایل سریع
+# ---------------------------------------------------------------- قانون هر گروه تایم‌فریم
+# برای هر گروه از تایم‌فریم‌های چارت، حداقل تعداد صرافی و حداقل وزن جدا بگذارید.
+# هر تعداد گروه [[rule]] می‌توانید بنویسید؛ یک تایم‌فریم فقط در یک گروه باشد.
+# تایم‌فریمی که در هیچ گروهی نیست (مثلاً 60m و 120m و 180m) از min_exchanges و
+# min_weight همان پروفایل و اگر نداشت از [signal] بالا استفاده می‌کند.
+# اولویت: [[rule]] ← تنظیم خود پروفایل ← [signal]
 [[rule]]
 timeframes = ["3m", "15m"]
-min_exchanges = 8
-min_weight = 40
+min_exchanges = 2
+min_weight = 10
 
 [[rule]]
-timeframes = ["30m", "45m", "60m"]
-min_exchanges = 4
-min_weight = 20
+timeframes = ["30m", "45m"]    # برای اجرای 45m آن را به chart_timeframes پروفایل fast هم اضافه کنید
+min_exchanges = 2
+min_weight = 10
 
-
+# ---------------------------------------------------------------- پروفایل سریع
 [profile.fast]
 enabled = true
-chart_timeframes = ["3m", "15m", "30m", "45m", "60m"]   # حداقل 3m
+chart_timeframes = ["3m", "15m", "30m"]   # حداقل 3m
 lower_timeframes = ["1m"]
 every_hours = 0              # 0 = در هر اجرا (هر ۱۵ دقیقه)
 first_window_min = 15        # اولین اجرا فقط کندل‌های ۱۵ دقیقه اخیر را بررسی می‌کند
@@ -58,7 +63,7 @@ tv_seconds = 300             # سقف زمان دانلود TradingView
 # ---------------------------------------------------------------- پروفایل کند
 [profile.slow]
 enabled = true
-chart_timeframes = ["60m", "120m", "180m", "240m"]
+chart_timeframes = ["60m", "120m", "180m"]
 lower_timeframes = ["3m", "5m"]           # هر تایم‌فریم چارت با هر دو LTF اجرا می‌شود (۶ ترکیب)
 every_hours = 4              # هر ۴ ساعت (به وقت تهران: ۰۰ ۰۴ ۰۸ ۱۲ ۱۶ ۲۰)
 first_window_min = 240
@@ -66,8 +71,35 @@ max_lookback_min = 1500
 max_run_minutes = 28
 backfill_seconds = 300
 tv_seconds = 420
-min_exchanges = 4
-min_weight = 20
+# min_exchanges = 2
+# min_weight = 10
+
+# ---------------------------------------------------------------- سیگنال‌های اضافه
+# هر [[extra]] یک مجموعه سیگنال جدا با ورودی‌ها و قانون مخصوص خودش است
+# (Min Volume، Different، تعداد صرافی، وزن). مجموعه‌های بالا دست نمی‌خورند.
+#   run = "fast" یا "slow": کدام پروفایل آن را اجرا کند (زمان‌بندی و کندل‌های دانلودشده
+#         همان پروفایل). lower_timeframes باید جزو LTFهای همان پروفایل باشد.
+#   در پیام تلگرام این سیگنال‌ها یک خط «Set: نام» اضافه دارند.
+#   قانون [[rule]] روی این مجموعه‌ها اثر ندارد؛ فقط مقدارهای همین بخش.
+# تنظیم‌های اختیاری دیگر: different، volume_sma_length، source، assets = ["BTC", ...]، enabled = false
+
+[[extra]]
+name = "mid"
+run = "fast"                              # هر ۱۵ دقیقه، کنار پروفایل fast
+chart_timeframes = ["30m", "45m", "60m"]
+lower_timeframes = ["1m"]
+min_volume = 59
+min_exchanges = 8
+min_weight = 40
+
+[[extra]]
+name = "long"
+run = "slow"                              # هر ۴ ساعت، کنار پروفایل slow
+chart_timeframes = ["120m", "180m", "240m"]
+lower_timeframes = ["3m", "5m"]
+min_volume = 59
+min_exchanges = 8
+min_weight = 40
 
 [assets]
 # ارزهایی که بررسی می‌شوند: BTC PEPE ZEC XAU TRX BNB
@@ -88,7 +120,7 @@ enabled = true
 
 [exchanges]
 # صرافی‌های ccxt که نمی‌خواهید، مثلاً ["BINANCE", "BYBIT"]
-exclude = ["LBANK"]
+exclude = []
 
 [ledger]
 # دفتر سیگنال: برای هر کندل، هر منبعی که به‌تنهایی شرط اندیکاتور را داشته باشد
@@ -97,6 +129,18 @@ exclude = ["LBANK"]
 enabled = true
 record_prices = true
 retention_days = 45          # فایل‌های قدیمی‌تر خودکار پاک می‌شوند
+# پژوهش پوزیشن معکوس: وقتی یک سیگنال نهایی (خرید یا فروش) صادر شد و کندل بعدی
+# همان تایم‌فریم رنگ مخالف داشت (خرید و کندل بعدی قرمز / فروش و کندل بعدی سبز)،
+# روی کلوز همان کندل بعدی وارد پوزیشن مخالف سیگنال می‌شویم. ورود و نتیجه سود و ضرر
+# (با همان قانون [trade]) در data/reverse_YYYY-MM-DD.csv ثبت و در اجراهای بعدی
+# کامل می‌شود. نیاز به record_prices = true دارد.
+reverse_research = true
+
+[trade]
+# قانون سود و زیان (مثل پنجره برنامه ویندوز) برای نتیجه پوزیشن معکوس
+min_profit_pct = 1.0         # رسیدن به این درصد سود = WIN
+max_dd_pct = -10.0           # رسیدن به این افت (منفی) = LOSS
+trade_bars = 1000            # حداکثر تعداد کندل بعد از ورود که بررسی می‌شود
 
 [telegram]
 # پیام تست تلگرام فقط یک بار (اولین اجرا) ارسال می‌شود.
