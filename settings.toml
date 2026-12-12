@@ -38,13 +38,13 @@ show_global_signals = false  # سیگنال GLOBAL LONG / SHORT
 # اولویت: [[rule]] ← تنظیم خود پروفایل ← [signal]
 [[rule]]
 timeframes = ["3m", "15m"]
-min_exchanges = 2
-min_weight = 10
+min_exchanges = 8
+min_weight = 40
 
 [[rule]]
 timeframes = ["30m", "45m"]    # برای اجرای 45m آن را به chart_timeframes پروفایل fast هم اضافه کنید
-min_exchanges = 2
-min_weight = 10
+min_exchanges = 4
+min_weight = 20
 
 # ---------------------------------------------------------------- پروفایل سریع
 [profile.fast]
@@ -71,8 +71,8 @@ max_lookback_min = 1500
 max_run_minutes = 28
 backfill_seconds = 300
 tv_seconds = 420
-# min_exchanges = 2
-# min_weight = 10
+min_exchanges = 4
+min_weight = 20
 
 # ---------------------------------------------------------------- سیگنال‌های اضافه
 # هر [[extra]] یک مجموعه سیگنال جدا با ورودی‌ها و قانون مخصوص خودش است
