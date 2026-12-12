@@ -1,2 +1,2 @@
 ts_ms,bar_open,coin,chart_tf,lower_tf,signal_side,reverse_side,next_open,next_close,entry_price,entry_ts_ms,max_profit_pct,max_dd_pct,result,status,origin
-1797098400000,2026-12-12 21:30,BNB,60m,5m,SELL,BUY,448.63,450.11,450.11,1797105600000,0.19,-0.06,,open,gh
+1797098400000,2026-12-12 21:30,BNB,60m,5m,SELL,BUY,448.63,450.11,450.11,1797105600000,0.53,-0.06,,open,gh
