@@ -1,2 +1,2 @@
 ts_ms,bar_open,coin,chart_tf,lower_tf,signal_side,reverse_side,next_open,next_close,entry_price,entry_ts_ms,max_profit_pct,max_dd_pct,result,status,origin
-1797219000000,2026-12-14 07:00,TRX,30m,1m,BUY,SELL,0.2774,0.2773,0.2773,1797222600000,0.05,-0.34,,open,gh
+1797219000000,2026-12-14 07:00,TRX,30m,1m,BUY,SELL,0.2774,0.2773,0.2773,1797222600000,0.05,-0.54,,open,gh
