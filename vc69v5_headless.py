@@ -659,8 +659,8 @@ async def run_ltf(eng, settings, prof, ltf, p, state, state_path, now_ms, deadli
                              probe_text(pr_["buy"], pr_["sell"]))
                     for side, info in app.signals_from(res):
                         text = app.format_signal(side, a, tf, ltf, B, info)
-                        if g["tag"]:
-                            text += f"\nSet: {g['tag']}"
+                        if g["tag"]:             # extra set: its name and its own Min Volume
+                            text += f"\nSet: {g['tag']} | Min Volume {gp.min_vol}"
                         log.info("SIGNAL\n%s", text)
                         if await tg_send(tg["token"], tg["chat"], text, dry, tg["proxy"]):
                             n_sig += 1
