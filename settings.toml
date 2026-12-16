@@ -42,14 +42,14 @@ min_exchanges = 8
 min_weight = 40
 
 [[rule]]
-timeframes = ["30m", "45m"]    # برای اجرای 45m آن را به chart_timeframes پروفایل fast هم اضافه کنید
+timeframes = ["30m", "45m", "60m"]    # برای اجرای 45m آن را به chart_timeframes پروفایل fast هم اضافه کنید
 min_exchanges = 4
 min_weight = 20
 
 # ---------------------------------------------------------------- پروفایل سریع
 [profile.fast]
 enabled = true
-chart_timeframes = ["30m", "45m",  "60m"]   # حداقل 3m
+chart_timeframes = ["3m", "15m", "30m", "45m",  "60m"]   # حداقل 3m
 lower_timeframes = ["1m"]
 every_hours = 0              # 0 = در هر اجرا (هر ۱۵ دقیقه)
 first_window_min = 15        # اولین اجرا فقط کندل‌های ۱۵ دقیقه اخیر را بررسی می‌کند
@@ -120,7 +120,7 @@ enabled = true
 
 [exchanges]
 # صرافی‌های ccxt که نمی‌خواهید، مثلاً ["BINANCE", "BYBIT"]
-exclude = []
+exclude = ["LBANK"]
 
 [ledger]
 # دفتر سیگنال: برای هر کندل، هر منبعی که به‌تنهایی شرط اندیکاتور را داشته باشد
