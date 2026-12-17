@@ -1,4 +1,4 @@
 ts_ms,bar_open,coin,chart_tf,lower_tf,signal_side,reverse_side,next_open,next_close,entry_price,entry_ts_ms,max_profit_pct,max_dd_pct,result,status,origin
 1797406380000,2026-12-16 11:03,BTC,3m,1m,BUY,SELL,44253.2,44238.4,44238.4,1797406740000,1.87,-0.82,WIN,done,gh
 1797427080000,2026-12-16 16:48,XAU,3m,1m,SELL,BUY,3642.99,3645.94,3645.94,1797427440000,1.02,-0.71,WIN,done,gh
-1797422400000,2026-12-16 15:30,BTC,240m,5m,SELL,BUY,42796,43733,43733,1797451200000,0.0,0.0,,open,gh-long
+1797422400000,2026-12-16 15:30,BTC,240m,5m,SELL,BUY,42796,43733,43733,1797451200000,1.12,-0.18,WIN,done,gh-long
