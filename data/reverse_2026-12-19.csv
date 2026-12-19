@@ -1,3 +1,3 @@
 ts_ms,bar_open,coin,chart_tf,lower_tf,signal_side,reverse_side,next_open,next_close,entry_price,entry_ts_ms,max_profit_pct,max_dd_pct,result,status,origin
 1797670440000,2026-12-19 12:24,BTC,3m,1m,BUY,SELL,47003.24,46984.52,46984.52,1797670800000,0.36,-0.6,,open,gh
-1797675660000,2026-12-19 13:51,ZEC,3m,1m,SELL,BUY,675.88,676.74,676.74,1797676020000,0.56,-0.55,,open,gh
+1797675660000,2026-12-19 13:51,ZEC,3m,1m,SELL,BUY,675.88,676.74,676.74,1797676020000,0.56,-0.65,,open,gh
