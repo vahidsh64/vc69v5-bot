@@ -539,6 +539,36 @@ async def fill_tv(eng, p, crypto, cfd, n_crypto, n_cfd_by_series, budget_s):
                     return
 
 
+def fmt_price(x):
+    """Readable price for any coin: BTC 98765.43, TRX 0.2845, PEPE 0.0000045."""
+    if x >= 100:
+        return f"{x:.2f}"
+    if x >= 1:
+        return f"{x:.4f}"
+    return f"{x:.8f}".rstrip("0").rstrip(".") or "0"
+
+
+def candle_close(lst, C_ms, B):
+    """Close of the chart candle that closed at B, from the price reference of the coin
+    (the same reference as the ledger and the reverse research). None when unavailable."""
+    t_open = B - C_ms
+    for s in app.price_reference_order(lst):
+        ts, _o, _h, _l, c = app.chart_ohlc(s, C_ms, B)
+        if ts and ts[-1] == t_open:
+            return c[-1]
+    return None
+
+
+def add_price_line(text, price):
+    """Insert 'Price: ...' right after the 'Weight:' line (before the time line)."""
+    if price is None:
+        return text
+    lines = text.split("\n")
+    at = next((i + 1 for i, ln in enumerate(lines) if ln.startswith("Weight:")), max(len(lines) - 1, 1))
+    lines.insert(at, f"Price: {fmt_price(price)}")
+    return "\n".join(lines)
+
+
 def probe_text(res_buy, res_sell):
     parts = []
     for side, info in (("BUY", res_buy), ("SELL", res_sell)):
@@ -659,6 +689,10 @@ async def run_ltf(eng, settings, prof, ltf, p, state, state_path, now_ms, deadli
                              probe_text(pr_["buy"], pr_["sell"]))
                     for side, info in app.signals_from(res):
                         text = app.format_signal(side, a, tf, ltf, B, info)
+                        try:
+                            text = add_price_line(text, candle_close(lst, C_ms, B))
+                        except Exception as e:  # noqa: BLE001
+                            log.warning("price line skipped: %s", e)
                         if g["tag"]:             # extra set: its name and its own Min Volume
                             text += f"\nSet: {g['tag']} | Min Volume {gp.min_vol}"
                         log.info("SIGNAL\n%s", text)
