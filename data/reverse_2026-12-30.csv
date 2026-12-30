@@ -1,2 +1,2 @@
 ts_ms,bar_open,coin,chart_tf,lower_tf,signal_side,reverse_side,next_open,next_close,entry_price,entry_ts_ms,max_profit_pct,max_dd_pct,result,status,origin
-1798596000000,2026-12-30 05:30,BTC,60m,5m,BUY,SELL,48209.4,47917.6,47917.6,1798603200000,0.48,-1.89,,open,gh
+1798596000000,2026-12-30 05:30,BTC,60m,5m,BUY,SELL,48209.4,47917.6,47917.6,1798603200000,0.48,-1.92,,open,gh
