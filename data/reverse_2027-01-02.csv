@@ -1,3 +1,4 @@
 ts_ms,bar_open,coin,chart_tf,lower_tf,signal_side,reverse_side,next_open,next_close,entry_price,entry_ts_ms,max_profit_pct,max_dd_pct,result,status,origin
-1798848900000,2027-01-02 03:45,BNB,3m,1m,BUY,SELL,445.25,444.72,444.72,1798849260000,0.92,-1.19,,open,gh
+1798848900000,2027-01-02 03:45,BNB,3m,1m,BUY,SELL,445.25,444.72,444.72,1798849260000,0.92,-1.23,,open,gh
 1798869600000,2027-01-02 09:30,ZEC,60m,5m,BUY,SELL,903.42,885.61,885.61,1798876800000,0.44,-3.94,,open,gh
+1798885080000,2027-01-02 13:48,BTC,3m,1m,SELL,BUY,47101.5,47136.5,47136.5,1798885440000,0.1,-0.05,,open,gh
